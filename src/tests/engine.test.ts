@@ -6,7 +6,14 @@ import { exportRangeString, parseRangeString, rangeStats } from '../engine/range
 import { generatePreflopSolution } from '../engine/preflopGto'
 import { solvePostflopSpot } from '../engine/postflopSolver'
 import { createFullRange, narrowPostflopRange, narrowPreflopRange } from '../engine/rangeNarrowing'
-import { applyAction, chooseBotAction, getLegalActions, startNewHand } from '../engine/tableSim'
+import {
+  applyAction,
+  buildSavedHandRecord,
+  chooseBotAction,
+  getLegalActions,
+  startNewHand,
+} from '../engine/tableSim'
+import { buildStepDecisionMatrix, compressRange, decompressRange } from '../engine/handHistory'
 
 describe('Poker Evaluator', () => {
   it('ranks hand categories strictly in order', () => {
@@ -279,8 +286,31 @@ describe('Table Simulator & Dynamic Range Narrowing', () => {
     expect(state.street).toBe('showdown')
     expect(state.winnerSummary).toBeTruthy()
     expect(state.logs.length).toBeGreaterThan(0)
+    expect(state.snapshots.length).toBeGreaterThanOrEqual(state.logs.length)
     // Chips conserved: total stacks across both players must equal 200BB
     const totalChips = state.players.reduce((s, p) => s + p.stack, 0)
     expect(totalChips).toBeCloseTo(200, 1)
+
+    // Verify saved history record & single-step 13x13 decision matrix reconstruction
+    const record = buildSavedHandRecord(state)
+    expect(record.steps.length).toBe(state.snapshots.length)
+    const firstActionStep = record.steps.find((s) => s.actorSeatId >= 0)
+    expect(firstActionStep).toBeTruthy()
+    const dm = buildStepDecisionMatrix(record, firstActionStep!)
+    expect(dm).not.toBeNull()
+    expect(Object.keys(dm!.cells)).toHaveLength(169)
+    const sumPct =
+      dm!.totals.allinPct + dm!.totals.raisePct + dm!.totals.callPct + dm!.totals.foldPct
+    expect(sumPct).toBeCloseTo(100, 0)
+  })
+
+  it('compresses and decompresses sparse ranges losslessly above threshold', () => {
+    const r = parseRangeString('AA-QQ, AKs, 87s:0.5')
+    const sparse = compressRange(r)
+    expect(Object.keys(sparse).length).toBe(5)
+    const restored = decompressRange(sparse)
+    expect(restored.AA).toBe(1)
+    expect(restored['87s']).toBe(0.5)
+    expect(restored['72o']).toBe(0)
   })
 })

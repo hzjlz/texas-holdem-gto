@@ -19,6 +19,12 @@ import {
   nearestStackBucket,
 } from './rangeNarrowing'
 import { WeightedRange, rangeStats } from './rangeParser'
+import {
+  HandStepSnapshot,
+  SavedHandRecord,
+  SnapshotSeat,
+  compressRange,
+} from './handHistory'
 
 export type Street = 'preflop' | 'flop' | 'turn' | 'river' | 'showdown'
 
@@ -151,9 +157,12 @@ export interface SimSettings {
 }
 
 export interface GameState {
+  handId: string
   handNumber: number
   mode: 'hu' | '6max'
   tableFormat: TableFormat
+  startingStackBB: number
+  coachProfile: StrategyProfile
   deck: CardId[]
   board: CardId[]
   street: Street
@@ -166,8 +175,10 @@ export interface GameState {
   players: PlayerSeat[]
   logs: HandLogEntry[]
   feedbacks: DecisionFeedback[]
+  snapshots: HandStepSnapshot[]
   winnerSummary: string | null
   winners: number[]
+  heroDeltaBB: number
   heroNetBB: number
   liveAdvice: LiveGtoAdvice | null
 }
@@ -275,9 +286,12 @@ export function startNewHand(
   const firstToAct = settings.mode === 'hu' ? sbIdx : (bbIdx + 1) % seatCount
 
   const state: GameState = {
+    handId: `hand_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     handNumber: prevHandNumber + 1,
     mode: settings.mode,
     tableFormat: settings.mode === 'hu' ? 'hu' : '6max',
+    startingStackBB: settings.startingStackBB,
+    coachProfile: settings.coachProfile,
     deck: deck.slice(ptr),
     board: [],
     street: 'preflop',
@@ -290,14 +304,68 @@ export function startNewHand(
     players,
     logs: [],
     feedbacks: [],
+    snapshots: [],
     winnerSummary: null,
     winners: [],
+    heroDeltaBB: 0,
     heroNetBB: prevHeroNetBB,
     liveAdvice: null,
   }
 
   state.liveAdvice = computeLiveAdvice(state, settings.coachProfile)
   return state
+}
+
+function captureSeats(players: PlayerSeat[], coachProfile: StrategyProfile): SnapshotSeat[] {
+  return players.map((p) => ({
+    id: p.id,
+    name: p.name,
+    isHero: p.isHero,
+    avatar: p.isHero ? '🧑' : (p.persona?.avatar ?? '🤖'),
+    personaSubtitle: p.persona?.subtitle,
+    profile: p.isHero ? coachProfile : (p.persona?.profile ?? 'gto'),
+    position: p.position,
+    stack: p.stack,
+    committed: p.committed,
+    totalInvested: p.totalInvested,
+    cards: [p.cards[0], p.cards[1]],
+    folded: p.folded,
+    allIn: p.allIn,
+    lastActionText: p.lastActionText,
+    range: compressRange(p.range),
+  }))
+}
+
+export function buildSavedHandRecord(state: GameState): SavedHandRecord {
+  const hero = state.players[0]
+  const totalEvLossBB = roundBB(state.feedbacks.reduce((s, f) => s + f.evLossBB, 0))
+  const opponents = state.players
+    .filter((p) => !p.isHero)
+    .map((p) => p.name)
+    .slice(0, 3)
+    .join(', ')
+
+  return {
+    id: state.handId,
+    savedAt: Date.now(),
+    handNumber: state.handNumber,
+    mode: state.mode,
+    tableFormat: state.tableFormat,
+    startingStackBB: state.startingStackBB,
+    coachProfile: state.coachProfile,
+    buttonIndex: state.buttonIndex,
+    heroPosition: hero.position,
+    heroCards: [hero.cards[0], hero.cards[1]],
+    heroHandLabel: normalizeComboLabel(hero.cards[0], hero.cards[1]),
+    finalBoard: [...state.board],
+    finalPotBB: state.pot,
+    heroDeltaBB: state.heroDeltaBB,
+    totalEvLossBB,
+    winnerSummary: state.winnerSummary ?? '对局进行中',
+    winners: [...state.winners],
+    opponentsSummary: state.mode === 'hu' ? opponents : `6-Max (${opponents}...)`,
+    steps: state.snapshots,
+  }
 }
 
 function roundBB(v: number): number {
@@ -642,11 +710,18 @@ export function applyAction(
   const actor = players[prevState.activeSeatIndex]
   const logs = [...prevState.logs]
   const feedbacks = [...prevState.feedbacks]
+  const snapshots = [...prevState.snapshots]
+
+  // Capture pre-action seat state & equity metrics for exact single-step replay
+  const seatsBefore = captureSeats(prevState.players, coachProfile)
+  const facingBetBefore = Math.max(0, roundBB(prevState.currentBet - actor.committed))
+  const preflopSpotBefore = inferPreflopSpot(prevState.preflopRaises, actor.position, prevState.mode)
 
   // Record GTO coaching feedback before mutating if actor is Hero
+  let stepFeedback: DecisionFeedback | null = null
   if (actor.isHero) {
-    const fb = evaluateHeroDecision(prevState, option)
-    if (fb) feedbacks.push(fb)
+    stepFeedback = evaluateHeroDecision(prevState, option)
+    if (stepFeedback) feedbacks.push(stepFeedback)
   }
 
   const villainRef = getPrimaryVillain(prevState)
@@ -747,8 +822,53 @@ export function applyAction(
         : `范围动态收缩至 ${rStats.percent.toFixed(1)}% (${Math.round(rStats.combos)} combos)`,
   })
 
+  // Record rich step snapshot for single-step history replay
+  const seatsAfter = captureSeats(players, coachProfile)
+  const adv = prevState.liveAdvice
+  snapshots.push({
+    stepIndex: snapshots.length,
+    street: prevState.street,
+    board: [...prevState.board],
+    potBeforeBB: prevState.pot,
+    potAfterBB: pot,
+    currentBetBeforeBB: prevState.currentBet,
+    facingBetBB: facingBetBefore,
+    preflopSpot: preflopSpotBefore,
+    actorSeatId: actor.id,
+    actorName: actor.name,
+    actorPosition: actor.position,
+    actorIsHero: actor.isHero,
+    actorProfile,
+    primaryVillainSeatId: adv?.primaryVillainId ?? villainRef?.id ?? null,
+    actionKind: option.kind,
+    actionLabel: option.label,
+    amountBB: option.extraCostBB,
+    heroHandEquityPct: adv?.heroHandEquity ? roundBB(adv.heroHandEquity.heroEquity) : null,
+    rangeVsRangeEquityPct: adv?.rangeVsRangeEquity ? roundBB(adv.rangeVsRangeEquity.heroEquity) : null,
+    heroNutSharePct: adv?.rangeVsRangeEquity ? roundBB(adv.rangeVsRangeEquity.heroNutShare) : null,
+    villainNutSharePct: adv?.rangeVsRangeEquity
+      ? roundBB(adv.rangeVsRangeEquity.villainNutShare)
+      : null,
+    potOddsPct: adv?.potOddsPct ?? 0,
+    mdfPct: adv?.mdfPct ?? 100,
+    spr: adv?.spr ?? roundBB(actor.stack / Math.max(1, prevState.pot)),
+    seatsBefore,
+    seatsAfter,
+    feedback: stepFeedback
+      ? {
+          chosenLabel: stepFeedback.chosenLabel,
+          gtoBestLabel: stepFeedback.gtoBestLabel,
+          gtoFreqOfChosen: stepFeedback.gtoFreqOfChosen,
+          evLossBB: stepFeedback.evLossBB,
+          grade: stepFeedback.grade,
+          explanation: stepFeedback.explanation,
+        }
+      : null,
+  })
+
   const nextState: GameState = {
     ...prevState,
+    coachProfile,
     players,
     pot,
     currentBet,
@@ -756,6 +876,7 @@ export function applyAction(
     preflopRaises,
     logs,
     feedbacks,
+    snapshots,
   }
 
   // Check if only 1 player remains (everyone else folded)
@@ -769,6 +890,7 @@ export function applyAction(
     nextState.activeSeatIndex = -1
     nextState.winners = [winner.id]
     nextState.winnerSummary = `${winner.name} (${winner.position}) 逼退所有对手，赢得 ${pot.toFixed(1)}BB 底池！`
+    nextState.heroDeltaBB = heroDelta
     nextState.heroNetBB = roundBB(prevState.heroNetBB + heroDelta)
     nextState.liveAdvice = null
     return nextState
@@ -890,13 +1012,45 @@ function resolveShowdown(state: GameState): GameState {
       ? `平分底池！${names} 以「${catName}」各分得 ${share.toFixed(1)}BB。`
       : `摊牌结算：${names} 以「${catName}」赢得 ${state.pot.toFixed(1)}BB 底池！`
 
+  const finalSeats = captureSeats(state.players, state.coachProfile)
+  const showdownSnap: HandStepSnapshot = {
+    stepIndex: state.snapshots.length,
+    street: 'showdown',
+    board: [...state.board],
+    potBeforeBB: state.pot,
+    potAfterBB: state.pot,
+    currentBetBeforeBB: 0,
+    facingBetBB: 0,
+    preflopSpot: 'RFI',
+    actorSeatId: -1,
+    actorName: '摊牌结算',
+    actorPosition: hero.position,
+    actorIsHero: false,
+    actorProfile: state.coachProfile,
+    primaryVillainSeatId: null,
+    actionLabel: summary,
+    amountBB: state.pot,
+    heroHandEquityPct: heroWon ? (winners.length > 1 ? 50 : 100) : 0,
+    rangeVsRangeEquityPct: null,
+    heroNutSharePct: null,
+    villainNutSharePct: null,
+    potOddsPct: 0,
+    mdfPct: 100,
+    spr: 0,
+    seatsBefore: finalSeats,
+    seatsAfter: finalSeats,
+    feedback: null,
+  }
+
   return {
     ...state,
     street: 'showdown',
     activeSeatIndex: -1,
     winners: winners.map((w) => w.id),
     winnerSummary: summary,
+    heroDeltaBB: heroDelta,
     heroNetBB: roundBB(state.heroNetBB + heroDelta),
+    snapshots: [...state.snapshots, showdownSnap],
     liveAdvice: null,
   }
 }

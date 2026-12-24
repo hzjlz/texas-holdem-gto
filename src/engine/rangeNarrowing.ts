@@ -283,3 +283,273 @@ export function narrowPostflopRange(params: {
   }
   return next
 }
+
+export interface DecisionCellStrategy {
+  weight: number // Actor's reaching range weight in [0..1]
+  allin: number // 0..1 (All-in / Overbet / Heavy Raise)
+  raise: number // 0..1 (Bet / Raise)
+  call: number // 0..1 (Check / Call)
+  fold: number // 0..1 (Fold — 0 when facing 0 bet)
+  ev: number // Estimated node EV in BB
+}
+
+export interface DecisionRangeMatrix {
+  street: 'preflop' | 'flop' | 'turn' | 'river'
+  facingBet: boolean
+  cells: Record<string, DecisionCellStrategy>
+  actionLabels: {
+    allin: string
+    raise: string
+    call: string
+    fold: string
+  }
+  totals: {
+    reachingCombos: number
+    reachingPct: number
+    allinPct: number
+    raisePct: number
+    callPct: number
+    foldPct: number
+  }
+}
+
+/**
+ * Computes a complete 13x13 GTO strategy matrix for a specific decision node
+ * (both Preflop and Postflop), conditioned on the actor's reaching range!
+ * Each cell shows exact mixed action frequencies for every hand in the actor's range.
+ */
+export function computeDecisionRangeMatrix(params: {
+  street: 'preflop' | 'flop' | 'turn' | 'river'
+  actorRange: WeightedRange
+  board: CardId[]
+  potBB: number
+  effectiveStackBB: number
+  facingBetBB: number
+  position: Position
+  villainPosition: Position
+  spot: SpotType
+  tableFormat: TableFormat
+  profile: StrategyProfile
+}): DecisionRangeMatrix {
+  const {
+    street,
+    actorRange,
+    board,
+    potBB,
+    effectiveStackBB,
+    facingBetBB,
+    position,
+    villainPosition,
+    spot,
+    tableFormat,
+    profile,
+  } = params
+
+  const facingBet = facingBetBB > 0.001
+  const cells: Record<string, DecisionCellStrategy> = {}
+  let reachCombos = 0
+  let sumAllin = 0
+  let sumRaise = 0
+  let sumCall = 0
+  let sumFold = 0
+
+  if (street === 'preflop' || board.length < 3) {
+    const sol = generatePreflopSolution({
+      tableFormat,
+      position,
+      villainPosition,
+      spot,
+      stackBB: nearestStackBucket(effectiveStackBB),
+      profile,
+      ante: false,
+    })
+
+    for (const cell of ALL_169_HANDS) {
+      const w = actorRange[cell.label] ?? 0
+      const f = sol.matrix[cell.label]
+      cells[cell.label] = {
+        weight: w,
+        allin: f.allin,
+        raise: f.raise,
+        call: f.call,
+        fold: f.fold,
+        ev: f.ev,
+      }
+      if (w > 0.01) {
+        const eff = cell.combos * w
+        reachCombos += eff
+        sumAllin += eff * f.allin
+        sumRaise += eff * f.raise
+        sumCall += eff * f.call
+        sumFold += eff * f.fold
+      }
+    }
+
+    const denom = Math.max(1e-6, reachCombos)
+    return {
+      street: 'preflop',
+      facingBet,
+      cells,
+      actionLabels: sol.actionLabels,
+      totals: {
+        reachingCombos: reachCombos,
+        reachingPct: (reachCombos / 1326) * 100,
+        allinPct: (sumAllin / denom) * 100,
+        raisePct: (sumRaise / denom) * 100,
+        callPct: (sumCall / denom) * 100,
+        foldPct: (sumFold / denom) * 100,
+      },
+    }
+  }
+
+  // Postflop 13x13 GTO strategy matrix over actor's reaching range
+  const safePot = Math.max(1, potBB)
+  const spr = Math.max(0.2, effectiveStackBB / safePot)
+  const betToPot = facingBetBB / safePot
+  const boardMask = cardsToMask(board)
+
+  const bluffMod =
+    profile === 'lag'
+      ? 1.35
+      : profile === 'exploit_nit'
+        ? 1.45
+        : profile === 'tight'
+          ? 0.55
+          : profile === 'exploit_station'
+            ? 0.32
+            : 1.0
+
+  const looseCallMod =
+    profile === 'exploit_station' ? 1.35 : profile === 'tight' || profile === 'icm_bubble' ? 0.72 : 1.0
+
+  const actionLabels = facingBet
+    ? {
+        allin: spr <= 1.8 ? 'Raise All-in' : '重加注 / All-in',
+        raise: 'Raise 加注',
+        call: 'Call 跟注',
+        fold: 'Fold 弃牌',
+      }
+    : {
+        allin: spr <= 1.8 ? 'All-in 推全下' : '大注 75%~125%',
+        raise: '轻注 33%~50%',
+        call: 'Check 过牌',
+        fold: 'Fold (不可用)',
+      }
+
+  for (const cell of ALL_169_HANDS) {
+    const w = actorRange[cell.label] ?? 0
+    if (w <= 0.01) {
+      cells[cell.label] = { weight: 0, allin: 0, raise: 0, call: 0, fold: 0, ev: 0 }
+      continue
+    }
+
+    const { madeStrength: s, drawPotential: d } = handBoardStrength(cell.label, board, boardMask)
+    let allin = 0
+    let raise = 0
+    let call = 0
+    let fold = 0
+    let ev = 0
+
+    if (!facingBet) {
+      // Acting first: Big Bet/Overbet (allin slot), Small/Med Bet (raise slot), Check (call slot)
+      if (s >= 0.8) {
+        allin = 0.65
+        raise = 0.22
+        call = 0.13
+      } else if (s >= 0.62) {
+        allin = 0.25
+        raise = 0.55
+        call = 0.2
+      } else if (s >= 0.42) {
+        allin = 0.05
+        raise = 0.25
+        call = 0.7
+      } else if (d >= 0.45 && board.length < 5) {
+        allin = Math.min(0.65, 0.35 * bluffMod)
+        raise = Math.min(0.55, 0.42 * bluffMod)
+        call = Math.max(0.05, 1 - allin - raise)
+      } else if (d >= 0.25 && board.length < 5) {
+        allin = Math.min(0.25, 0.1 * bluffMod)
+        raise = Math.min(0.45, 0.28 * bluffMod)
+        call = Math.max(0.1, 1 - allin - raise)
+      } else {
+        // Air: occasional polarized bluff / range c-bet
+        allin = Math.min(0.2, 0.06 * bluffMod)
+        raise = Math.min(0.35, 0.14 * bluffMod)
+        call = Math.max(0.2, 1 - allin - raise)
+      }
+      ev = safePot * (s * 0.95 + d * 0.22 - 0.15)
+    } else {
+      // Facing a bet: Heavy Raise/Jam (allin), Raise (raise), Call (call), Fold (fold)
+      const potOdds = facingBetBB / (safePot + facingBetBB * 2)
+      const callThresh = Math.min(0.65, potOdds * 1.15 + betToPot * 0.12) / looseCallMod
+
+      if (s >= 0.82) {
+        allin = spr <= 2.2 ? 0.65 : 0.3
+        raise = spr <= 2.2 ? 0.15 : 0.45
+        call = Math.max(0.15, 1 - allin - raise)
+      } else if (s >= 0.64) {
+        allin = spr <= 1.5 ? 0.25 : 0.05
+        raise = 0.2
+        call = 1 - allin - raise
+      } else if (s >= callThresh) {
+        raise = 0.05
+        call = 0.85
+        fold = 0.1
+      } else if (d >= 0.45 && board.length < 5) {
+        raise = Math.min(0.45, 0.24 * bluffMod)
+        call = Math.min(0.85, 0.66 * looseCallMod)
+        fold = Math.max(0, 1 - raise - call)
+      } else if (s >= callThresh * 0.78) {
+        call = Math.min(0.65, 0.38 * looseCallMod)
+        fold = 1 - call
+      } else {
+        // Pure air facing bet: mostly fold, rare blocker raise
+        raise = Math.min(0.12, 0.04 * bluffMod)
+        call = Math.min(0.12, 0.04 * looseCallMod)
+        fold = Math.max(0, 1 - raise - call)
+      }
+      ev = Math.max(0, safePot * (s + d * 0.25) - facingBetBB * (1 - s))
+    }
+
+    const total = allin + raise + call + fold
+    if (total > 0) {
+      allin = Math.round((allin / total) * 100) / 100
+      raise = Math.round((raise / total) * 100) / 100
+      call = Math.round((call / total) * 100) / 100
+      fold = Math.max(0, Math.round((1 - allin - raise - call) * 100) / 100)
+    }
+
+    cells[cell.label] = {
+      weight: w,
+      allin,
+      raise,
+      call,
+      fold,
+      ev: Math.round(ev * 100) / 100,
+    }
+
+    const eff = cell.combos * w
+    reachCombos += eff
+    sumAllin += eff * allin
+    sumRaise += eff * raise
+    sumCall += eff * call
+    sumFold += eff * fold
+  }
+
+  const denom = Math.max(1e-6, reachCombos)
+  return {
+    street,
+    facingBet,
+    cells,
+    actionLabels,
+    totals: {
+      reachingCombos: reachCombos,
+      reachingPct: (reachCombos / 1326) * 100,
+      allinPct: (sumAllin / denom) * 100,
+      raisePct: (sumRaise / denom) * 100,
+      callPct: (sumCall / denom) * 100,
+      foldPct: (sumFold / denom) * 100,
+    },
+  }
+}

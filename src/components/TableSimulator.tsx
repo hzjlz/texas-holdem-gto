@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { CardId, normalizeComboLabel } from '../engine/cards'
+import { SavedHandRecord } from '../engine/handHistory'
 import {
   BOT_PERSONAS,
   BotPersonaId,
@@ -8,6 +9,7 @@ import {
   PlayerSeat,
   SimSettings,
   applyAction,
+  buildSavedHandRecord,
   chooseBotAction,
   getLegalActions,
   getPrimaryVillain,
@@ -23,6 +25,7 @@ import {
   Eye,
   EyeOff,
   Flame,
+  History,
   Play,
   RotateCcw,
   ShieldAlert,
@@ -30,6 +33,11 @@ import {
   Trophy,
   Users,
 } from 'lucide-react'
+
+interface TableSimulatorProps {
+  onSaveHand: (record: SavedHandRecord) => void
+  onOpenReplay: (handId: string) => void
+}
 
 const DEFAULT_SETTINGS: SimSettings = {
   mode: 'hu',
@@ -63,12 +71,24 @@ const CardBack: React.FC<{ size?: 'sm' | 'md' }> = ({ size = 'sm' }) => (
   </div>
 )
 
-export const TableSimulator: React.FC = () => {
+export const TableSimulator: React.FC<TableSimulatorProps> = ({
+  onSaveHand,
+  onOpenReplay,
+}) => {
   const [settings, setSettings] = useState<SimSettings>(DEFAULT_SETTINGS)
   const [game, setGame] = useState<GameState>(() => startNewHand(DEFAULT_SETTINGS))
   const [inspectedSeatId, setInspectedSeatId] = useState<number | null>(null)
   const [botThinking, setBotThinking] = useState<boolean>(false)
   const [showAdviceOverlay, setShowAdviceOverlay] = useState<boolean>(true)
+  const savedHandIdsRef = useRef<Set<string>>(new Set())
+
+  // Automatically archive every finished hand into local history for single-step replay
+  useEffect(() => {
+    if (game.street === 'showdown' && game.snapshots.length > 0 && !savedHandIdsRef.current.has(game.handId)) {
+      savedHandIdsRef.current.add(game.handId)
+      onSaveHand(buildSavedHandRecord(game))
+    }
+  }, [game, onSaveHand])
 
   const activePlayer = game.activeSeatIndex >= 0 ? game.players[game.activeSeatIndex] : null
   const isHeroTurn = Boolean(activePlayer?.isHero && game.street !== 'showdown')
@@ -381,13 +401,26 @@ export const TableSimulator: React.FC = () => {
                     </span>
                   </div>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!savedHandIdsRef.current.has(game.handId) && game.snapshots.length > 0) {
+                        savedHandIdsRef.current.add(game.handId)
+                        onSaveHand(buildSavedHandRecord(game))
+                      }
+                      onOpenReplay(game.handId)
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-500 px-4 py-2.5 text-sm font-extrabold text-white shadow-lg shadow-indigo-500/20 hover:bg-indigo-400"
+                  >
+                    <History className="h-4 w-4" /> 单步复盘本手 (含13×13范围图)
+                  </button>
                   <button
                     type="button"
                     onClick={handleNextHand}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-extrabold text-slate-950 shadow-lg shadow-emerald-500/20 hover:bg-emerald-400"
                   >
-                    <Play className="h-4 w-4 fill-current" /> 下一手牌 (换位发牌)
+                    <Play className="h-4 w-4 fill-current" /> 下一手牌
                   </button>
                   <button
                     type="button"

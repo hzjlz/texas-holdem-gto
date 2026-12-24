@@ -1,16 +1,44 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { PreflopConfig, generatePreflopSolution } from './engine/preflopGto'
 import { WeightedRange } from './engine/rangeParser'
+import {
+  SavedHandRecord,
+  clearHandHistory,
+  deleteHandRecord,
+  loadHandHistory,
+  saveHandRecord,
+} from './engine/handHistory'
 import { PreflopStudio } from './components/PreflopStudio'
 import { EquityPanel } from './components/EquityPanel'
 import { PostflopSolverPanel } from './components/PostflopSolverPanel'
 import { TableSimulator } from './components/TableSimulator'
-import { BrainCircuit, Calculator, Grid3X3, Spade, Swords } from 'lucide-react'
+import { HandReplayStudio } from './components/HandReplayStudio'
+import { BrainCircuit, Calculator, Grid3X3, History, Spade, Swords } from 'lucide-react'
 
-type TabId = 'simulator' | 'preflop' | 'equity' | 'postflop'
+type TabId = 'simulator' | 'replay' | 'preflop' | 'equity' | 'postflop'
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('simulator')
+  const [handHistory, setHandHistory] = useState<SavedHandRecord[]>(() => loadHandHistory())
+  const [selectedReplayId, setSelectedReplayId] = useState<string | null>(null)
+
+  const handleSaveHand = useCallback((record: SavedHandRecord) => {
+    setHandHistory(saveHandRecord(record))
+  }, [])
+
+  const handleOpenReplay = useCallback((handId: string) => {
+    setSelectedReplayId(handId)
+    setActiveTab('replay')
+  }, [])
+
+  const handleDeleteHand = useCallback((id: string) => {
+    setHandHistory(deleteHandRecord(id))
+  }, [])
+
+  const handleClearHistory = useCallback(() => {
+    setHandHistory(clearHandHistory())
+    setSelectedReplayId(null)
+  }, [])
 
   const [preflopConfig, setPreflopConfig] = useState<PreflopConfig>({
     tableFormat: '6max',
@@ -70,10 +98,16 @@ export default function App() {
 
           <nav className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-900/90 p-1 ring-1 ring-slate-800">
             {[
-              { id: 'simulator' as const, label: '实战模拟对战', icon: Swords },
-              { id: 'preflop' as const, label: '翻前 GTO 范围', icon: Grid3X3 },
-              { id: 'equity' as const, label: '胜率预测引擎', icon: Calculator },
-              { id: 'postflop' as const, label: '翻后 CFR 求解', icon: BrainCircuit },
+              { id: 'simulator' as const, label: '实战模拟对战', icon: Swords, badge: 0 },
+              {
+                id: 'replay' as const,
+                label: '历史单步复盘',
+                icon: History,
+                badge: handHistory.length,
+              },
+              { id: 'preflop' as const, label: '翻前 GTO 范围', icon: Grid3X3, badge: 0 },
+              { id: 'equity' as const, label: '胜率预测引擎', icon: Calculator, badge: 0 },
+              { id: 'postflop' as const, label: '翻后 CFR 求解', icon: BrainCircuit, badge: 0 },
             ].map((tab) => {
               const Icon = tab.icon
               const active = activeTab === tab.id
@@ -82,7 +116,7 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
                     active
                       ? 'bg-emerald-500 text-slate-950 shadow'
                       : 'text-slate-300 hover:bg-slate-800 hover:text-white'
@@ -90,6 +124,15 @@ export default function App() {
                 >
                   <Icon className="h-3.5 w-3.5" />
                   {tab.label}
+                  {tab.badge > 0 && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none ${
+                        active ? 'bg-slate-950/20 text-slate-950' : 'bg-indigo-500/30 text-indigo-200'
+                      }`}
+                    >
+                      {tab.badge}
+                    </span>
+                  )}
                 </button>
               )
             })}
@@ -100,7 +143,18 @@ export default function App() {
       {/* Main Content */}
       <main className="mx-auto max-w-[1440px] px-4 py-5 sm:px-6">
         <div className={activeTab === 'simulator' ? 'block' : 'hidden'}>
-          <TableSimulator />
+          <TableSimulator onSaveHand={handleSaveHand} onOpenReplay={handleOpenReplay} />
+        </div>
+
+        <div className={activeTab === 'replay' ? 'block' : 'hidden'}>
+          <HandReplayStudio
+            history={handHistory}
+            selectedHandId={selectedReplayId}
+            onSelectHandId={setSelectedReplayId}
+            onDeleteHand={handleDeleteHand}
+            onClearHistory={handleClearHistory}
+            onBackToTable={() => setActiveTab('simulator')}
+          />
         </div>
 
         <div className={activeTab === 'preflop' ? 'block' : 'hidden'}>

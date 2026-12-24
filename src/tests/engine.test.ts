@@ -14,6 +14,7 @@ import {
   startNewHand,
 } from '../engine/tableSim'
 import { buildStepDecisionMatrix, compressRange, decompressRange } from '../engine/handHistory'
+import { analyzeEffectiveStacks, buildSidePots, resolvePotPayouts } from '../engine/sidePots'
 
 describe('Poker Evaluator', () => {
   it('ranks hand categories strictly in order', () => {
@@ -312,5 +313,84 @@ describe('Table Simulator & Dynamic Range Narrowing', () => {
     expect(restored.AA).toBe(1)
     expect(restored['87s']).toBe(0.5)
     expect(restored['72o']).toBe(0)
+  })
+})
+
+describe('Unequal Stacks, Side Pots & Multi-Opponent Effective Stack', () => {
+  it('splits Main Pot, Side Pot and uncalled excess refund accurately', () => {
+    // Seat 0: shorty 20BB all-in (best hand)
+    // Seat 1: mid 60BB all-in (2nd best hand)
+    // Seat 2: deep 100BB (worst hand, 40BB uncalled excess)
+    // Seat 3: folded after putting 10BB dead money
+    const slices = buildSidePots([
+      { id: 0, name: 'Shorty', totalInvested: 20, folded: false },
+      { id: 1, name: 'Mid', totalInvested: 60, folded: false },
+      { id: 2, name: 'Deep', totalInvested: 100, folded: false },
+      { id: 3, name: 'Folder', totalInvested: 10, folded: true },
+    ])
+
+    // Main Pot: 10*4 + 10*3 = 70BB (eligible: 0, 1, 2)
+    // Side Pot 1: 40*2 = 80BB (eligible: 1, 2)
+    // Uncalled refund: 40*1 = 40BB (eligible: 2)
+    const totalSliced = slices.reduce((s, x) => s + x.amount, 0)
+    expect(totalSliced).toBeCloseTo(190, 2)
+    expect(slices.filter((s) => !s.isUncalledRefund)).toHaveLength(2)
+
+    const scores = new Map<number, number>([
+      [0, 900], // Shorty wins Main Pot ONLY
+      [1, 500], // Mid wins Side Pot 1
+      [2, 100], // Deep gets 40BB uncalled refund only
+    ])
+    const { awardsByPlayer } = resolvePotPayouts(slices, scores)
+    expect(awardsByPlayer.get(0)).toBeCloseTo(70, 2)
+    expect(awardsByPlayer.get(1)).toBeCloseTo(80, 2)
+    expect(awardsByPlayer.get(2)).toBeCloseTo(40, 2)
+  })
+
+  it('detects behind short-stack re-shove threat and conserves chips in unequal 6-max hand', () => {
+    const seats = [
+      { id: 0, position: 'CO', stack: 100, committed: 0, totalInvested: 0, folded: false, allIn: false, actedThisStreet: false },
+      { id: 1, position: 'BTN', stack: 180, committed: 0, totalInvested: 0, folded: false, allIn: false, actedThisStreet: false },
+      { id: 2, position: 'SB', stack: 18, committed: 0.5, totalInvested: 0.5, folded: false, allIn: false, actedThisStreet: false },
+      { id: 3, position: 'BB', stack: 99, committed: 1, totalInvested: 1, folded: false, allIn: false, actedThisStreet: false },
+    ]
+    const ctx = analyzeEffectiveStacks({
+      actor: seats[0],
+      players: seats,
+      street: 'preflop',
+      preflopRaises: 0,
+      currentBet: 1,
+    })
+    expect(ctx.minBehindStackBB).toBeCloseTo(18.5, 1)
+    expect(ctx.reshoveThreat).toBeGreaterThan(0.3)
+    expect(ctx.effectiveStackBB).toBeLessThan(100)
+
+    // Full unequal-stack 6-Max simulation conserves total table chips exactly
+    const seatStacks = [100, 220, 45, 24, 150, 75]
+    const expectedTotal = seatStacks.reduce((a, b) => a + b, 0)
+    let state = startNewHand({
+      mode: '6max',
+      startingStackBB: 100,
+      seatStacksBB: seatStacks,
+      persistStacks: true,
+      botLineup: ['gto_pro', 'lag_shark', 'calling_station', 'nit_rock', 'maniac'],
+      revealBotCards: false,
+      coachProfile: 'gto',
+    })
+
+    let guard = 0
+    while (state.street !== 'showdown' && guard < 80) {
+      guard++
+      const opts = getLegalActions(state)
+      const actor = state.players[state.activeSeatIndex]
+      const chosen = actor.isHero
+        ? (opts.find((o) => o.kind === 'allin' || o.kind === 'call' || o.kind === 'check') ?? opts[0])
+        : chooseBotAction(state)
+      state = applyAction(state, chosen, 'gto')
+    }
+
+    expect(state.street).toBe('showdown')
+    const finalChips = state.players.reduce((s, p) => s + p.stack, 0)
+    expect(finalChips).toBeCloseTo(expectedTotal, 1)
   })
 })

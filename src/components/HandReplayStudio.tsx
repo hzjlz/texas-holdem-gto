@@ -413,9 +413,23 @@ export const HandReplayStudio: React.FC<HandReplayStudioProps> = ({
 
               {/* Center Pot & Board */}
               <div className="absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center">
-                <div className="mb-1.5 rounded-full border border-amber-400/30 bg-black/60 px-3 py-0.5 font-mono text-[11px] font-bold text-amber-200">
+                <div className="mb-1 rounded-full border border-amber-400/30 bg-black/60 px-3 py-0.5 font-mono text-[11px] font-bold text-amber-200">
                   {step.potBeforeBB.toFixed(1)} → {step.potAfterBB.toFixed(1)} BB
                 </div>
+                {step.potSlices && step.potSlices.filter((s) => !s.isUncalledRefund).length > 1 && (
+                  <div className="mb-1 flex flex-wrap justify-center gap-1">
+                    {step.potSlices
+                      .filter((s) => !s.isUncalledRefund)
+                      .map((sl) => (
+                        <span
+                          key={sl.name}
+                          className="rounded-full bg-sky-500/20 px-2 py-0.5 font-mono text-[9px] font-bold text-sky-200"
+                        >
+                          {sl.name.split(' ')[0]} {sl.amount.toFixed(1)}
+                        </span>
+                      ))}
+                  </div>
+                )}
                 <div className="flex items-center gap-1">
                   {step.board.length > 0 ? (
                     step.board.map((cid: CardId) => <CardBadge key={cid} card={cid} size="sm" />)
@@ -491,6 +505,12 @@ export const HandReplayStudio: React.FC<HandReplayStudioProps> = ({
                   SPR {step.spr.toFixed(1)} · MDF {step.mdfPct.toFixed(0)}%
                 </span>
               </div>
+
+              {step.effectiveStackDesc && (
+                <div className="mt-2.5 rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-1.5 text-[11px] font-medium text-sky-200">
+                  {step.effectiveStackDesc}
+                </div>
+              )}
 
               <div className="mt-3 grid grid-cols-3 gap-2 text-center font-mono">
                 <div className="rounded-xl bg-slate-900 p-2 ring-1 ring-slate-800">

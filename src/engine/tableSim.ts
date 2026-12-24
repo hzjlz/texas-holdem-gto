@@ -16,7 +16,6 @@ import {
   createFullRange,
   narrowPostflopRange,
   narrowPreflopRange,
-  nearestStackBucket,
 } from './rangeNarrowing'
 import { WeightedRange, rangeStats } from './rangeParser'
 import {
@@ -25,6 +24,14 @@ import {
   SnapshotSeat,
   compressRange,
 } from './handHistory'
+import {
+  EffectiveStackContext,
+  PotPayout,
+  PotSlice,
+  analyzeEffectiveStacks,
+  buildSidePots,
+  resolvePotPayouts,
+} from './sidePots'
 
 export type Street = 'preflop' | 'flop' | 'turn' | 'river' | 'showdown'
 
@@ -146,11 +153,14 @@ export interface LiveGtoAdvice {
   potOddsPct: number
   mdfPct: number
   spr: number
+  stackContext: EffectiveStackContext
 }
 
 export interface SimSettings {
   mode: 'hu' | '6max'
   startingStackBB: number
+  seatStacksBB?: number[] // Individual starting stack per seat (Hero at index 0)
+  persistStacks?: boolean // Carry over stacks between hands (auto top-up busted seats)
   botLineup: BotPersonaId[] // 1 for HU, up to 5 for 6max
   revealBotCards: boolean
   coachProfile: StrategyProfile
@@ -167,6 +177,8 @@ export interface GameState {
   board: CardId[]
   street: Street
   pot: number
+  potSlices: PotSlice[]
+  payouts: PotPayout[]
   currentBet: number
   minRaiseTo: number
   preflopRaises: number
@@ -222,6 +234,7 @@ export function startNewHand(
   prevHandNumber = 0,
   prevButtonIndex = -1,
   prevHeroNetBB = 0,
+  carryStacks?: number[],
 ): GameState {
   const seatCount = settings.mode === 'hu' ? 2 : 6
   const buttonIndex = (prevButtonIndex + 1) % seatCount
@@ -244,6 +257,13 @@ export function startNewHand(
       settings.botLineup[i - 1] ?? defaultSixBots[(i - 1) % defaultSixBots.length]
     const persona = isHero ? undefined : BOT_PERSONAS[botId]
     const cards: Combo = [deck[ptr++], deck[ptr++]]
+    const configuredStack = settings.seatStacksBB?.[i] ?? settings.startingStackBB
+    const carried = carryStacks?.[i]
+    // In persistent mode, carry over remaining chips; auto-rebuy if busted (< 2BB)
+    const initialStack =
+      settings.persistStacks && carried !== undefined && carried >= 2
+        ? roundBB(carried)
+        : Math.max(5, Math.min(500, configuredStack))
 
     players.push({
       id: i,
@@ -251,7 +271,7 @@ export function startNewHand(
       isHero,
       persona,
       position: positions[i],
-      stack: settings.startingStackBB,
+      stack: initialStack,
       committed: 0,
       totalInvested: 0,
       cards,
@@ -296,6 +316,8 @@ export function startNewHand(
     board: [],
     street: 'preflop',
     pot,
+    potSlices: buildSidePots(players),
+    payouts: [],
     currentBet: 1.0,
     minRaiseTo: 2.0,
     preflopRaises: 0,
@@ -398,7 +420,14 @@ export function computeLiveAdvice(
   }
 
   const toCall = Math.max(0, roundBB(state.currentBet - hero.committed))
-  const effStack = Math.max(0.5, Math.min(hero.stack, villain.stack))
+  const stackContext = analyzeEffectiveStacks({
+    actor: hero,
+    players: state.players,
+    street: state.street,
+    preflopRaises: state.preflopRaises,
+    currentBet: state.currentBet,
+  })
+  const effStack = Math.max(0.5, stackContext.effectiveStackBB)
   const spr = roundBB(effStack / Math.max(1, state.pot))
   const potOddsPct = toCall > 0 ? roundBB((toCall / (state.pot + toCall)) * 100) : 0
   const mdfPct = toCall > 0 ? roundBB((state.pot / (state.pot + toCall)) * 100) : 100
@@ -424,9 +453,10 @@ export function computeLiveAdvice(
       position: hero.position,
       villainPosition: villain.position,
       spot,
-      stackBB: nearestStackBucket(effStack + hero.committed),
+      stackBB: effStack,
       profile: coachProfile,
       ante: false,
+      reshoveThreat: stackContext.reshoveThreat,
     })
     const handLabel = normalizeComboLabel(hero.cards[0], hero.cards[1])
     return {
@@ -445,6 +475,7 @@ export function computeLiveAdvice(
       potOddsPct,
       mdfPct,
       spr,
+      stackContext,
     }
   }
 
@@ -469,6 +500,7 @@ export function computeLiveAdvice(
       potOddsPct,
       mdfPct,
       spr,
+      stackContext,
     }
   }
 
@@ -480,6 +512,7 @@ export function computeLiveAdvice(
     potOddsPct,
     mdfPct,
     spr,
+    stackContext,
   }
 }
 
@@ -778,6 +811,15 @@ export function applyAction(
     }
   }
 
+  // Compute actor's pre-action multi-opponent effective stack context
+  const actorStackCtx = analyzeEffectiveStacks({
+    actor: prevState.players[prevState.activeSeatIndex],
+    players: prevState.players,
+    street: prevState.street,
+    preflopRaises: prevState.preflopRaises,
+    currentBet: prevState.currentBet,
+  })
+
   // Dynamically narrow actor's perceived 13x13 range!
   if (prevState.street === 'preflop') {
     const spot = inferPreflopSpot(prevState.preflopRaises, actor.position, prevState.mode)
@@ -788,8 +830,9 @@ export function applyAction(
       villainPosition: villainRef?.position ?? 'BB',
       spot,
       tableFormat: prevState.tableFormat,
-      stackBB: actor.stack + actor.totalInvested,
+      stackBB: actorStackCtx.effectiveStackBB,
       profile: actorProfile,
+      reshoveThreat: actorStackCtx.reshoveThreat,
     })
   } else {
     const betToPot =
@@ -805,6 +848,7 @@ export function applyAction(
     })
   }
 
+  const potSlices = buildSidePots(players)
   const rStats = rangeStats(actor.range)
   logs.push({
     step: logs.length + 1,
@@ -819,7 +863,7 @@ export function applyAction(
     note:
       option.kind === 'fold'
         ? '弃牌退出底池'
-        : `范围动态收缩至 ${rStats.percent.toFixed(1)}% (${Math.round(rStats.combos)} combos)`,
+        : `有效深度 ${actorStackCtx.effectiveStackBB.toFixed(0)}BB · 范围收缩至 ${rStats.percent.toFixed(1)}% (${Math.round(rStats.combos)} combos)`,
   })
 
   // Record rich step snapshot for single-step history replay
@@ -851,7 +895,11 @@ export function applyAction(
       : null,
     potOddsPct: adv?.potOddsPct ?? 0,
     mdfPct: adv?.mdfPct ?? 100,
-    spr: adv?.spr ?? roundBB(actor.stack / Math.max(1, prevState.pot)),
+    spr: adv?.spr ?? roundBB(actorStackCtx.effectiveStackBB / Math.max(1, prevState.pot)),
+    effectiveStackBB: actorStackCtx.effectiveStackBB,
+    effectiveStackDesc: actorStackCtx.description,
+    reshoveThreat: actorStackCtx.reshoveThreat,
+    potSlices,
     seatsBefore,
     seatsAfter,
     feedback: stepFeedback
@@ -871,6 +919,8 @@ export function applyAction(
     coachProfile,
     players,
     pot,
+    potSlices,
+    payouts: [],
     currentBet,
     minRaiseTo,
     preflopRaises,
@@ -981,36 +1031,43 @@ function advanceStreetOrShowdown(state: GameState, coachProfile: StrategyProfile
 
 function resolveShowdown(state: GameState): GameState {
   const contenders = state.players.filter((p) => !p.folded)
-  let bestScore = -1
-  let winners: PlayerSeat[] = []
-
+  const handScores = new Map<number, number>()
   for (const p of contenders) {
-    const score = evaluateCards([p.cards[0], p.cards[1], ...state.board])
-    if (score > bestScore) {
-      bestScore = score
-      winners = [p]
-    } else if (score === bestScore) {
-      winners.push(p)
+    handScores.set(p.id, evaluateCards([p.cards[0], p.cards[1], ...state.board]))
+  }
+
+  // Exact Main Pot + Side Pots resolution for arbitrary unequal stacks
+  const potSlices = buildSidePots(state.players)
+  const { payouts, awardsByPlayer } = resolvePotPayouts(potSlices, handScores)
+
+  for (const p of state.players) {
+    const award = awardsByPlayer.get(p.id) ?? 0
+    if (award > 0) {
+      p.stack = roundBB(p.stack + award)
     }
   }
 
-  const share = roundBB(state.pot / winners.length)
-  for (const w of winners) {
-    w.stack = roundBB(w.stack + share)
-  }
-
   const hero = state.players[0]
-  const heroWon = winners.some((w) => w.isHero)
-  const heroDelta = heroWon
-    ? roundBB(share - hero.totalInvested)
-    : roundBB(-hero.totalInvested)
+  const heroAward = awardsByPlayer.get(hero.id) ?? 0
+  const heroDelta = roundBB(heroAward - hero.totalInvested)
 
-  const catName = HAND_CATEGORY_NAMES[scoreCategory(bestScore)]
-  const names = winners.map((w) => `${w.name} (${w.position})`).join(' & ')
-  const summary =
-    winners.length > 1
-      ? `平分底池！${names} 以「${catName}」各分得 ${share.toFixed(1)}BB。`
-      : `摊牌结算：${names} 以「${catName}」赢得 ${state.pot.toFixed(1)}BB 底池！`
+  const contestedPayouts = payouts.filter((po) => !po.isUncalledRefund)
+  const allWinnerIds = Array.from(new Set(contestedPayouts.flatMap((po) => po.winnerIds)))
+
+  const summaryParts = contestedPayouts.map((po) => {
+    const winPlayers = po.winnerIds
+      .map((id) => state.players.find((p) => p.id === id)!)
+      .filter(Boolean)
+    const topScore = handScores.get(po.winnerIds[0]) ?? 0
+    const catName = HAND_CATEGORY_NAMES[scoreCategory(topScore)]
+    const names = winPlayers.map((w) => `${w.name}(${w.position})`).join(' & ')
+    return contestedPayouts.length > 1
+      ? `${po.potName} ${po.amount.toFixed(1)}BB → ${names}「${catName}」`
+      : winPlayers.length > 1
+        ? `平分底池！${names} 以「${catName}」各分得 ${po.sharePerWinner.toFixed(1)}BB`
+        : `摊牌结算：${names} 以「${catName}」赢得 ${po.amount.toFixed(1)}BB 底池`
+  })
+  const summary = summaryParts.join(' ｜ ') || '本手牌已结束'
 
   const finalSeats = captureSeats(state.players, state.coachProfile)
   const showdownSnap: HandStepSnapshot = {
@@ -1030,13 +1087,14 @@ function resolveShowdown(state: GameState): GameState {
     primaryVillainSeatId: null,
     actionLabel: summary,
     amountBB: state.pot,
-    heroHandEquityPct: heroWon ? (winners.length > 1 ? 50 : 100) : 0,
+    heroHandEquityPct: heroAward > 0 ? roundBB(Math.min(100, (heroAward / Math.max(1, state.pot)) * 100)) : 0,
     rangeVsRangeEquityPct: null,
     heroNutSharePct: null,
     villainNutSharePct: null,
     potOddsPct: 0,
     mdfPct: 100,
     spr: 0,
+    potSlices,
     seatsBefore: finalSeats,
     seatsAfter: finalSeats,
     feedback: null,
@@ -1045,8 +1103,10 @@ function resolveShowdown(state: GameState): GameState {
   return {
     ...state,
     street: 'showdown',
+    potSlices,
+    payouts,
     activeSeatIndex: -1,
-    winners: winners.map((w) => w.id),
+    winners: allWinnerIds,
     winnerSummary: summary,
     heroDeltaBB: heroDelta,
     heroNetBB: roundBB(state.heroNetBB + heroDelta),
@@ -1075,6 +1135,14 @@ export function chooseBotAction(state: GameState): LegalActionOption {
 
   const r = Math.random()
 
+  const botStackCtx = analyzeEffectiveStacks({
+    actor: bot,
+    players: state.players,
+    street: state.street,
+    preflopRaises: state.preflopRaises,
+    currentBet: state.currentBet,
+  })
+
   if (state.street === 'preflop') {
     const spot = inferPreflopSpot(state.preflopRaises, bot.position, state.mode)
     const sol = generatePreflopSolution({
@@ -1082,9 +1150,10 @@ export function chooseBotAction(state: GameState): LegalActionOption {
       position: bot.position,
       villainPosition: opp?.position ?? 'BB',
       spot,
-      stackBB: nearestStackBucket(bot.stack + bot.totalInvested),
+      stackBB: botStackCtx.effectiveStackBB,
       profile,
       ante: false,
+      reshoveThreat: botStackCtx.reshoveThreat,
     })
     const f = sol.matrix[handLabel]
     let pAllin = f.allin
@@ -1118,8 +1187,8 @@ export function chooseBotAction(state: GameState): LegalActionOption {
     return pickByKind(['check', 'fold']) ?? options[0]
   }
 
-  // Postflop: run CFR solver from bot's perspective against opponent's perceived range
-  const effStack = Math.max(1, Math.min(bot.stack, opp?.stack ?? bot.stack))
+  // Postflop: run CFR solver from bot's perspective against opponent's perceived range using live effective stack
+  const effStack = Math.max(1, botStackCtx.effectiveStackBB)
   const isIP = opp ? isHeroInPositionPostflop(state, bot.id, opp.id) : true
   const sol = solvePostflopSpot({
     heroHand: bot.cards,

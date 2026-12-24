@@ -37,9 +37,10 @@ export interface PreflopConfig {
   position: Position
   villainPosition: Position
   spot: SpotType
-  stackBB: StackDepth
+  stackBB: number
   profile: StrategyProfile
   ante: boolean
+  reshoveThreat?: number // 0..1 intensity of short-stack re-shove threats behind Hero
 }
 
 export interface PreflopSolution {
@@ -233,7 +234,16 @@ function roundFreq(v: number): number {
 }
 
 export function generatePreflopSolution(config: PreflopConfig): PreflopSolution {
-  const { tableFormat, position, villainPosition, spot, stackBB, profile, ante } = config
+  const {
+    tableFormat,
+    position,
+    villainPosition,
+    spot,
+    stackBB,
+    profile,
+    ante,
+    reshoveThreat = 0,
+  } = config
 
   const matrix: Record<string, ActionFrequencies> = {}
   const posIdx = POSITION_LOOSENESS[position]
@@ -243,9 +253,11 @@ export function generatePreflopSolution(config: PreflopConfig): PreflopSolution 
   const formatDelta = tableFormat === '9max' ? -4.5 : tableFormat === 'hu' ? 11.0 : 0
   const anteDelta = ante ? 3.2 : 0
 
-  // Stack depth weights
-  const shortFactor = stackBB <= 20 ? 1 : stackBB <= 40 ? 0.48 : 0
-  const deepFactor = stackBB >= 200 ? 1 : stackBB >= 150 ? 0.6 : stackBB >= 100 ? 0.2 : 0
+  // Continuous stack depth weights (supports arbitrary 5BB..300BB unequal stacks)
+  const clampedStack = Math.max(5, Math.min(300, stackBB))
+  const shortFactor = clamp01((52 - clampedStack) / 34)
+  const deepFactor = clamp01((clampedStack - 85) / 115)
+  const threat = clamp01(reshoveThreat)
 
   // Profile modifiers
   let thresholdShift = 0
@@ -300,11 +312,18 @@ export function generatePreflopSolution(config: PreflopConfig): PreflopSolution 
 
   for (const cell of ALL_169_HANDS) {
     const f = HAND_FEATURES[cell.label]
-    // Composite play score conditioned on stack depth
+    // Composite play score conditioned on continuous stack depth & behind short-stack re-shove threat
+    // When short stacks sit behind Hero, suited connectors lose implied odds while high cards/pairs gain call-off value
+    const reshoveAdj =
+      threat > 0
+        ? threat * ((f.allinPower - f.impliedOdds) * 0.14 - (f.allinPower < 58 ? 4.2 : 0))
+        : 0
+
     const composite =
       f.strength * (1 - shortFactor * 0.45 - deepFactor * 0.2) +
       f.allinPower * (shortFactor * 0.45) +
-      f.impliedOdds * (deepFactor * 0.26)
+      f.impliedOdds * (deepFactor * 0.26) +
+      reshoveAdj
 
     let allin = 0
     let raise = 0
@@ -540,7 +559,7 @@ export function generatePreflopSolution(config: PreflopConfig): PreflopSolution 
   }
 }
 
-function getActionLabels(spot: SpotType, stackBB: StackDepth) {
+function getActionLabels(spot: SpotType, stackBB: number) {
   switch (spot) {
     case 'RFI':
       return {
@@ -608,12 +627,16 @@ function buildStrategyNotes(config: PreflopConfig): string[] {
   const notes: string[] = []
   const { spot, stackBB, profile, position } = config
 
-  if (stackBB <= 20) {
-    notes.push('短筹码（20BB）：高牌原始胜率与口袋对价值大幅上升，同花小连张隐含赔率缩水，优先 Push/Fold。')
-  } else if (stackBB >= 150) {
-    notes.push(`深筹码（${stackBB}BB）：同花 A-x、同花连张与中低口袋对的坚果隐含赔率显著提升，降低大牌全下频率、增加翻后控制。`)
+  if (stackBB <= 25) {
+    notes.push(`短筹码（${Math.round(stackBB)}BB）：高牌原始胜率与口袋对价值大幅上升，同花小连张隐含赔率缩水，优先 Push/Fold。`)
+  } else if (stackBB >= 140) {
+    notes.push(`深筹码（${Math.round(stackBB)}BB）：同花 A-x、同花连张与中低口袋对的坚果隐含赔率显著提升，降低大牌全下频率、增加翻后控制。`)
   } else {
-    notes.push(`标准筹码（${stackBB}BB）：平衡高牌阻断与翻后可玩性，兼顾范围优势与坚果覆盖率。`)
+    notes.push(`有效筹码（${Math.round(stackBB)}BB）：平衡高牌阻断与翻后可玩性，兼顾范围优势与坚果覆盖率。`)
+  }
+
+  if ((config.reshoveThreat ?? 0) >= 0.25) {
+    notes.push('后位存在短码再推全下威胁：自动收缩边缘同花小连张开池，提高强高牌与口袋对的接全下比重。')
   }
 
   if (spot === 'VS_RFI') {

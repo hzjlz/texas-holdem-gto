@@ -7,6 +7,7 @@ import {
   createFullRange,
 } from './rangeNarrowing'
 import { WeightedRange, createEmptyRange } from './rangeParser'
+import { PotSlice } from './sidePots'
 
 export type SparseRange = Record<string, number>
 
@@ -82,6 +83,10 @@ export interface HandStepSnapshot {
   potOddsPct: number
   mdfPct: number
   spr: number
+  effectiveStackBB?: number
+  effectiveStackDesc?: string
+  reshoveThreat?: number
+  potSlices?: PotSlice[]
   seatsBefore: SnapshotSeat[]
   seatsAfter: SnapshotSeat[]
   feedback?: StepFeedbackSummary | null
@@ -179,13 +184,14 @@ export function buildStepDecisionMatrix(
     step.seatsBefore.find((s) => s.id === step.primaryVillainSeatId) ??
     step.seatsBefore.find((s) => s.id !== step.actorSeatId && !s.folded)
 
-  const effStack = Math.max(
+  const fallbackEff = Math.max(
     1,
     Math.min(
       actorBefore.stack + actorBefore.committed,
       (villainSeat?.stack ?? actorBefore.stack) + (villainSeat?.committed ?? 0),
     ),
   )
+  const effStack = step.effectiveStackBB ?? fallbackEff
 
   return computeDecisionRangeMatrix({
     street: step.street,
@@ -199,5 +205,6 @@ export function buildStepDecisionMatrix(
     spot: step.preflopSpot,
     tableFormat: record.tableFormat,
     profile: overrideProfile ?? (actorBefore.isHero ? record.coachProfile : actorBefore.profile),
+    reshoveThreat: step.reshoveThreat ?? 0,
   })
 }

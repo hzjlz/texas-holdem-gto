@@ -15,13 +15,15 @@ import {
   getPrimaryVillain,
   startNewHand,
 } from '../engine/tableSim'
-import { STACK_DEPTHS, STRATEGY_PROFILES, StrategyProfile } from '../engine/preflopGto'
+import { STRATEGY_PROFILES, StrategyProfile } from '../engine/preflopGto'
+import { STACK_PRESETS } from '../engine/sidePots'
 import { rangeStats } from '../engine/rangeParser'
 import { CardBadge } from './CardPicker'
 import { MiniRangeHeatMap } from './MiniRangeHeatMap'
 import {
   Award,
   Bot,
+  Coins,
   Eye,
   EyeOff,
   Flame,
@@ -29,6 +31,7 @@ import {
   Play,
   RotateCcw,
   ShieldAlert,
+  Sliders,
   Sparkles,
   Trophy,
   Users,
@@ -40,8 +43,10 @@ interface TableSimulatorProps {
 }
 
 const DEFAULT_SETTINGS: SimSettings = {
-  mode: 'hu',
+  mode: '6max',
   startingStackBB: 100,
+  seatStacksBB: [100, 220, 45, 24, 150, 75],
+  persistStacks: true,
   botLineup: ['gto_pro', 'lag_shark', 'calling_station', 'nit_rock', 'maniac'],
   revealBotCards: false,
   coachProfile: 'gto',
@@ -80,6 +85,8 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
   const [inspectedSeatId, setInspectedSeatId] = useState<number | null>(null)
   const [botThinking, setBotThinking] = useState<boolean>(false)
   const [showAdviceOverlay, setShowAdviceOverlay] = useState<boolean>(true)
+  const [showSeatEditor, setShowSeatEditor] = useState<boolean>(false)
+  const [presetId, setPresetId] = useState<string>('mixed_cash')
   const savedHandIdsRef = useRef<Set<string>>(new Set())
 
   // Automatically archive every finished hand into local history for single-step replay
@@ -119,13 +126,57 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
   }
 
   const handleNextHand = () => {
-    setGame((cur) => startNewHand(settings, cur.handNumber, cur.buttonIndex, cur.heroNetBB))
+    setGame((cur) => {
+      const carry = settings.persistStacks ? cur.players.map((p) => p.stack) : undefined
+      return startNewHand(settings, cur.handNumber, cur.buttonIndex, cur.heroNetBB, carry)
+    })
   }
 
   const handleApplySettings = (next: SimSettings) => {
     setSettings(next)
     setInspectedSeatId(null)
     setGame(startNewHand(next, 0, -1, 0))
+  }
+
+  const handleSelectStackPreset = (id: string) => {
+    setPresetId(id)
+    const preset = STACK_PRESETS.find((p) => p.id === id)
+    if (!preset) return
+    const nextStacks = settings.mode === 'hu' ? [...preset.stacksHU] : [...preset.stacks6Max]
+    handleApplySettings({
+      ...settings,
+      startingStackBB: nextStacks[0],
+      seatStacksBB: nextStacks,
+    })
+  }
+
+  const handleSwitchMode = (mode: 'hu' | '6max') => {
+    const preset = STACK_PRESETS.find((p) => p.id === presetId) ?? STACK_PRESETS[1]
+    const nextStacks = mode === 'hu' ? [...preset.stacksHU] : [...preset.stacks6Max]
+    handleApplySettings({
+      ...settings,
+      mode,
+      startingStackBB: nextStacks[0],
+      seatStacksBB: nextStacks,
+    })
+  }
+
+  const handleUpdateSeatStack = (seatIdx: number, stackBB: number) => {
+    const seatCount = settings.mode === 'hu' ? 2 : 6
+    const curStacks = Array.from(
+      { length: seatCount },
+      (_, i) => settings.seatStacksBB?.[i] ?? settings.startingStackBB,
+    )
+    curStacks[seatIdx] = Math.max(5, Math.min(500, stackBB))
+    setPresetId('custom')
+    handleApplySettings({ ...settings, seatStacksBB: curStacks })
+  }
+
+  const handleUpdateSeatBot = (seatIdx: number, botId: BotPersonaId) => {
+    if (seatIdx === 0) return
+    const nextLineup = [...settings.botLineup]
+    nextLineup[seatIdx - 1] = botId
+    handleApplySettings({ ...settings, botLineup: nextLineup })
   }
 
   const primaryVillain = useMemo(() => getPrimaryVillain(game), [game])
@@ -151,69 +202,77 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
     <div className="space-y-4">
       {/* Top Match Config Bar */}
       <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-800 bg-[#0e141f] p-3.5 shadow-lg lg:grid-cols-12">
-        <div className="flex flex-wrap items-center gap-2 lg:col-span-5">
+        <div className="flex flex-wrap items-center gap-2 lg:col-span-6">
           <div className="flex rounded-xl bg-slate-900 p-1 ring-1 ring-slate-800">
             <button
               type="button"
-              onClick={() => handleApplySettings({ ...settings, mode: 'hu' })}
+              onClick={() => handleSwitchMode('hu')}
               className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
                 settings.mode === 'hu'
                   ? 'bg-emerald-500 text-slate-950'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              <Bot className="h-3.5 w-3.5" /> 1v1 单挑 (HU)
+              <Bot className="h-3.5 w-3.5" /> 1v1 单挑
             </button>
             <button
               type="button"
-              onClick={() => handleApplySettings({ ...settings, mode: '6max' })}
+              onClick={() => handleSwitchMode('6max')}
               className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
                 settings.mode === '6max'
                   ? 'bg-emerald-500 text-slate-950'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              <Users className="h-3.5 w-3.5" /> 6人常规桌 (6-Max)
+              <Users className="h-3.5 w-3.5" /> 6-Max 混合桌
             </button>
           </div>
 
           <select
-            value={settings.startingStackBB}
-            onChange={(e) =>
-              handleApplySettings({ ...settings, startingStackBB: Number(e.target.value) })
-            }
+            value={presetId}
+            onChange={(e) => handleSelectStackPreset(e.target.value)}
             className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-bold text-sky-300 focus:outline-none"
-            title="初始有效筹码深度"
+            title="选择牌桌筹码深度结构"
           >
-            {STACK_DEPTHS.map((bb) => (
-              <option key={bb} value={bb}>
-                深度 {bb}BB
+            {STACK_PRESETS.map((pr) => (
+              <option key={pr.id} value={pr.id}>
+                筹码：{pr.name}
               </option>
             ))}
+            {presetId === 'custom' && <option value="custom">筹码：自定义各座位深度</option>}
           </select>
 
-          {settings.mode === 'hu' && (
-            <select
-              value={settings.botLineup[0]}
-              onChange={(e) =>
-                handleApplySettings({
-                  ...settings,
-                  botLineup: [e.target.value as BotPersonaId, ...settings.botLineup.slice(1)],
-                })
-              }
-              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-amber-200 focus:outline-none"
-              title="选择单挑陪练机器人风格"
-            >
-              {(Object.keys(BOT_PERSONAS) as BotPersonaId[]).map((id) => (
-                <option key={id} value={id}>
-                  对手：{BOT_PERSONAS[id].avatar} {BOT_PERSONAS[id].name}（{BOT_PERSONAS[id].subtitle}）
-                </option>
-              ))}
-            </select>
-          )}
+          <button
+            type="button"
+            onClick={() => setShowSeatEditor((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+              showSeatEditor
+                ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/60'
+                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+            title="单独调整每个座位的筹码深度与机器人风格"
+          >
+            <Sliders className="h-3.5 w-3.5" /> 自定义各座位筹码
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setSettings((s) => ({ ...s, persistStacks: !(s.persistStacks ?? true) }))
+            }
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+              settings.persistStacks
+                ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+            title="开启后下一手保留真实剩余筹码（破产自动补码）；关闭则每手恢复初始筹码"
+          >
+            <Coins className="h-3.5 w-3.5" />
+            {settings.persistStacks ? '真实筹码延续 ON' : '每手重置筹码'}
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2 lg:col-span-7">
+        <div className="flex flex-wrap items-center justify-end gap-2 lg:col-span-6">
           <div className="flex items-center gap-1.5 text-xs text-slate-400">
             <span>教练基准:</span>
             <select
@@ -267,6 +326,79 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
         </div>
       </div>
 
+      {/* Collapsible Per-Seat Stack & Bot Persona Editor */}
+      {showSeatEditor && (
+        <div className="rounded-2xl border border-sky-500/30 bg-[#0e141f] p-4 shadow-lg">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-sky-300">
+                自定义牌桌各座位筹码深度（5BB ~ 500BB）与陪练机器人策略
+              </div>
+              <div className="text-[11px] text-slate-400">
+                修改任意座位筹码或机器人后会立即重新发牌，并按主池/边池及多对手有效筹码动态求解。
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSeatEditor(false)}
+              className="rounded-lg bg-slate-800 px-3 py-1 text-xs text-slate-300 hover:bg-slate-700"
+            >
+              收起面板
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {game.players.map((p, idx) => {
+              const cfgStack = settings.seatStacksBB?.[idx] ?? settings.startingStackBB
+              return (
+                <div
+                  key={p.id}
+                  className="flex flex-col gap-2 rounded-xl border border-slate-800 bg-slate-900/80 p-3"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-white">
+                      {p.isHero ? '🧑 You (Hero)' : `${p.persona?.avatar} Seat ${idx} (${p.position})`}
+                    </span>
+                    <span className="font-mono font-bold text-sky-300">{cfgStack} BB</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={10}
+                      max={300}
+                      step={5}
+                      value={cfgStack}
+                      onChange={(e) => handleUpdateSeatStack(idx, Number(e.target.value))}
+                      className="flex-1 accent-sky-400"
+                    />
+                    <input
+                      type="number"
+                      min={5}
+                      max={500}
+                      value={cfgStack}
+                      onChange={(e) => handleUpdateSeatStack(idx, Number(e.target.value))}
+                      className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-white"
+                    />
+                  </div>
+                  {!p.isHero && (
+                    <select
+                      value={settings.botLineup[idx - 1] ?? 'gto_pro'}
+                      onChange={(e) => handleUpdateSeatBot(idx, e.target.value as BotPersonaId)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-amber-200 focus:outline-none"
+                    >
+                      {(Object.keys(BOT_PERSONAS) as BotPersonaId[]).map((bid) => (
+                        <option key={bid} value={bid}>
+                          {BOT_PERSONAS[bid].avatar} {BOT_PERSONAS[bid].name} · {BOT_PERSONAS[bid].subtitle}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Main Arena Split: Left Poker Table + Action Controls | Right Live Range & Equity HUD */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* Left: Visual Table + Hero Controls + Action Log */}
@@ -279,15 +411,32 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
 
             {/* Center Pot & Community Board */}
             <div className="absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center">
-              <div className="mb-2 flex items-center gap-2 rounded-full border border-amber-400/30 bg-black/55 px-4 py-1 backdrop-blur">
+              <div className="mb-1.5 flex items-center gap-2 rounded-full border border-amber-400/30 bg-black/55 px-4 py-1 backdrop-blur">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
                   {game.street}
                 </span>
                 <span className="text-slate-600">|</span>
                 <span className="font-mono text-sm font-black text-white">
-                  POT {game.pot.toFixed(1)} BB
+                  总底池 {game.pot.toFixed(1)} BB
                 </span>
               </div>
+
+              {/* Main Pot & Side Pots breakdown whenever unequal-stack side pots exist */}
+              {game.potSlices.filter((s) => !s.isUncalledRefund).length > 1 && (
+                <div className="mb-1.5 flex flex-wrap justify-center gap-1">
+                  {game.potSlices
+                    .filter((s) => !s.isUncalledRefund)
+                    .map((slice) => (
+                      <span
+                        key={slice.name}
+                        className="rounded-full border border-sky-400/40 bg-slate-950/80 px-2.5 py-0.5 font-mono text-[10px] font-bold text-sky-200"
+                        title={`参赛座位: ${slice.eligibleIds.map((id) => game.players[id]?.position).join(', ')}`}
+                      >
+                        {slice.name.split(' ')[0]} {slice.amount.toFixed(1)}BB ({slice.eligibleIds.length}人)
+                      </span>
+                    ))}
+                </div>
+              )}
 
               <div className="flex min-h-[56px] items-center gap-1.5">
                 {game.board.length > 0 ? (
@@ -592,6 +741,18 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
 
             {advice?.heroHandEquity ? (
               <div className="mt-3 space-y-3">
+                {/* Multi-stack Effective Depth Banner */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-[11px]">
+                  <span className="font-semibold text-sky-200">
+                    {advice.stackContext.description}
+                  </span>
+                  {advice.stackContext.reshoveThreat >= 0.25 && (
+                    <span className="rounded bg-amber-500/25 px-1.5 py-0.5 font-bold text-amber-300">
+                      防短码再推 {Math.round(advice.stackContext.reshoveThreat * 100)}%
+                    </span>
+                  )}
+                </div>
+
                 {/* Hero Hand vs Villain Range */}
                 <div className="rounded-xl bg-slate-900/80 p-3 ring-1 ring-slate-800">
                   <div className="flex items-baseline justify-between text-xs">

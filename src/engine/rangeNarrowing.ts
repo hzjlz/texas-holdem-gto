@@ -53,8 +53,19 @@ export function narrowPreflopRange(params: {
   tableFormat: TableFormat
   stackBB: number
   profile: StrategyProfile
+  reshoveThreat?: number
 }): WeightedRange {
-  const { prior, action, position, villainPosition, spot, tableFormat, stackBB, profile } = params
+  const {
+    prior,
+    action,
+    position,
+    villainPosition,
+    spot,
+    tableFormat,
+    stackBB,
+    profile,
+    reshoveThreat = 0,
+  } = params
   if (action === 'fold') return createEmptyRange()
 
   const sol = generatePreflopSolution({
@@ -62,9 +73,10 @@ export function narrowPreflopRange(params: {
     position,
     villainPosition,
     spot,
-    stackBB: nearestStackBucket(stackBB),
+    stackBB,
     profile,
     ante: false,
+    reshoveThreat,
   })
 
   const next = createEmptyRange()
@@ -330,6 +342,7 @@ export function computeDecisionRangeMatrix(params: {
   spot: SpotType
   tableFormat: TableFormat
   profile: StrategyProfile
+  reshoveThreat?: number
 }): DecisionRangeMatrix {
   const {
     street,
@@ -343,6 +356,7 @@ export function computeDecisionRangeMatrix(params: {
     spot,
     tableFormat,
     profile,
+    reshoveThreat = 0,
   } = params
 
   const facingBet = facingBetBB > 0.001
@@ -359,9 +373,10 @@ export function computeDecisionRangeMatrix(params: {
       position,
       villainPosition,
       spot,
-      stackBB: nearestStackBucket(effectiveStackBB),
+      stackBB: effectiveStackBB,
       profile,
       ante: false,
+      reshoveThreat,
     })
 
     for (const cell of ALL_169_HANDS) {

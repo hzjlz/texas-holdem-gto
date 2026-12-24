@@ -1,0 +1,221 @@
+import { describe, expect, it } from 'vitest'
+import { ALL_169_HANDS, makeCard } from '../engine/cards'
+import { evaluateCards, scoreCategory, analyzeBoardTexture } from '../engine/evaluator'
+import { calculateEquity } from '../engine/equity'
+import { exportRangeString, parseRangeString, rangeStats } from '../engine/rangeParser'
+import { generatePreflopSolution } from '../engine/preflopGto'
+import { solvePostflopSpot } from '../engine/postflopSolver'
+
+describe('Poker Evaluator', () => {
+  it('ranks hand categories strictly in order', () => {
+    const highCard = evaluateCards([
+      makeCard('A', 's'),
+      makeCard('K', 'h'),
+      makeCard('9', 'd'),
+      makeCard('7', 'c'),
+      makeCard('2', 's'),
+    ])
+    const onePair = evaluateCards([
+      makeCard('A', 's'),
+      makeCard('A', 'h'),
+      makeCard('9', 'd'),
+      makeCard('7', 'c'),
+      makeCard('2', 's'),
+    ])
+    const twoPair = evaluateCards([
+      makeCard('A', 's'),
+      makeCard('A', 'h'),
+      makeCard('9', 'd'),
+      makeCard('9', 'c'),
+      makeCard('2', 's'),
+    ])
+    const trips = evaluateCards([
+      makeCard('9', 's'),
+      makeCard('9', 'h'),
+      makeCard('9', 'd'),
+      makeCard('K', 'c'),
+      makeCard('2', 's'),
+    ])
+    const wheelStraight = evaluateCards([
+      makeCard('A', 's'),
+      makeCard('2', 'h'),
+      makeCard('3', 'd'),
+      makeCard('4', 'c'),
+      makeCard('5', 's'),
+    ])
+    const broadwayStraight = evaluateCards([
+      makeCard('A', 's'),
+      makeCard('K', 'h'),
+      makeCard('Q', 'd'),
+      makeCard('J', 'c'),
+      makeCard('T', 's'),
+    ])
+    const flush = evaluateCards([
+      makeCard('A', 's'),
+      makeCard('J', 's'),
+      makeCard('8', 's'),
+      makeCard('5', 's'),
+      makeCard('2', 's'),
+    ])
+    const fullHouse = evaluateCards([
+      makeCard('K', 's'),
+      makeCard('K', 'h'),
+      makeCard('K', 'd'),
+      makeCard('2', 'c'),
+      makeCard('2', 's'),
+    ])
+    const quads = evaluateCards([
+      makeCard('7', 's'),
+      makeCard('7', 'h'),
+      makeCard('7', 'd'),
+      makeCard('7', 'c'),
+      makeCard('A', 's'),
+    ])
+    const straightFlush = evaluateCards([
+      makeCard('9', 'h'),
+      makeCard('8', 'h'),
+      makeCard('7', 'h'),
+      makeCard('6', 'h'),
+      makeCard('5', 'h'),
+    ])
+
+    expect(scoreCategory(highCard)).toBe(0)
+    expect(scoreCategory(onePair)).toBe(1)
+    expect(scoreCategory(twoPair)).toBe(2)
+    expect(scoreCategory(trips)).toBe(3)
+    expect(scoreCategory(wheelStraight)).toBe(4)
+    expect(scoreCategory(flush)).toBe(5)
+    expect(scoreCategory(fullHouse)).toBe(6)
+    expect(scoreCategory(quads)).toBe(7)
+    expect(scoreCategory(straightFlush)).toBe(8)
+
+    expect(onePair).toBeGreaterThan(highCard)
+    expect(twoPair).toBeGreaterThan(onePair)
+    expect(trips).toBeGreaterThan(twoPair)
+    expect(wheelStraight).toBeGreaterThan(trips)
+    expect(broadwayStraight).toBeGreaterThan(wheelStraight)
+    expect(flush).toBeGreaterThan(broadwayStraight)
+    expect(fullHouse).toBeGreaterThan(flush)
+    expect(quads).toBeGreaterThan(fullHouse)
+    expect(straightFlush).toBeGreaterThan(quads)
+  })
+
+  it('distinguishes wet and dry board textures', () => {
+    const dry = analyzeBoardTexture([
+      makeCard('K', 's'),
+      makeCard('7', 'd'),
+      makeCard('2', 'c'),
+    ])
+    const wet = analyzeBoardTexture([
+      makeCard('J', 's'),
+      makeCard('T', 's'),
+      makeCard('9', 's'),
+    ])
+    expect(dry.rainbow).toBe(true)
+    expect(wet.monotone).toBe(true)
+    expect(wet.wetness).toBeGreaterThan(dry.wetness)
+  })
+})
+
+describe('Range Parser', () => {
+  it('parses and exports standard range strings accurately', () => {
+    expect(ALL_169_HANDS).toHaveLength(169)
+    const r = parseRangeString('QQ+, AKs, AKo:0.5')
+    expect(r.AA).toBe(1)
+    expect(r.KK).toBe(1)
+    expect(r.QQ).toBe(1)
+    expect(r.JJ).toBe(0)
+    expect(r.AKs).toBe(1)
+    expect(r.AKo).toBe(0.5)
+
+    // 6+6+6 + 4 + 12*0.5 = 28 combos
+    const stats = rangeStats(r)
+    expect(stats.combos).toBeCloseTo(28, 3)
+
+    const exported = exportRangeString(r)
+    expect(exported).toContain('QQ+')
+    expect(exported).toContain('AKs')
+  })
+})
+
+describe('Equity Calculator', () => {
+  it('computes classic AA vs KK preflop equity around ~82%', () => {
+    const res = calculateEquity({
+      heroHand: [makeCard('A', 's'), makeCard('A', 'h')],
+      villainHand: [makeCard('K', 'd'), makeCard('K', 'c')],
+      board: [],
+      iterations: 15000,
+    })
+    expect(res.heroEquity).toBeGreaterThan(78)
+    expect(res.heroEquity).toBeLessThan(86)
+    expect(res.heroEquity + res.villainEquity).toBeCloseTo(100, 1)
+  })
+
+  it('uses exact enumeration on flop for hand vs hand', () => {
+    const res = calculateEquity({
+      heroHand: [makeCard('A', 's'), makeCard('K', 's')],
+      villainHand: [makeCard('Q', 'h'), makeCard('Q', 'd')],
+      board: [makeCard('J', 's'), makeCard('T', 's'), makeCard('2', 'c')],
+    })
+    expect(res.exact).toBe(true)
+    expect(res.iterations).toBe(990)
+    // AsKs (royal flush draw + 2 overs) vs QhQd (blocks 2 Queens) on JsTs2c is mathematically ~56.06%
+    expect(res.heroEquity).toBeGreaterThan(54)
+    expect(res.heroEquity).toBeLessThan(58)
+  })
+})
+
+describe('Preflop GTO & Postflop Solver', () => {
+  it('opens wider from BTN than UTG and tightens under Tight/ICM profiles', () => {
+    const utg = generatePreflopSolution({
+      tableFormat: '6max',
+      position: 'UTG',
+      villainPosition: 'BB',
+      spot: 'RFI',
+      stackBB: 100,
+      profile: 'gto',
+      ante: false,
+    })
+    const btn = generatePreflopSolution({
+      tableFormat: '6max',
+      position: 'BTN',
+      villainPosition: 'BB',
+      spot: 'RFI',
+      stackBB: 100,
+      profile: 'gto',
+      ante: false,
+    })
+    const btnTight = generatePreflopSolution({
+      tableFormat: '6max',
+      position: 'BTN',
+      villainPosition: 'BB',
+      spot: 'RFI',
+      stackBB: 100,
+      profile: 'tight',
+      ante: false,
+    })
+
+    expect(btn.summary.vpipPct).toBeGreaterThan(utg.summary.vpipPct)
+    expect(btn.summary.vpipPct).toBeGreaterThan(btnTight.summary.vpipPct)
+    expect(utg.matrix.AA.raise).toBeGreaterThan(0.95)
+    expect(utg.matrix['72o'].fold).toBe(1)
+  })
+
+  it('solves postflop spot with valid frequency sum and positive EV for strong hand', () => {
+    const res = solvePostflopSpot({
+      heroHand: [makeCard('A', 's'), makeCard('A', 'h')],
+      villainRange: parseRangeString('TT-22, AJs-A2s, KQs-K9s, QJs-Q9s, JTs, T9s, 98s, AQo-ATo, KQo'),
+      board: [makeCard('A', 'd'), makeCard('7', 'c'), makeCard('2', 's')],
+      potBB: 6.5,
+      effectiveStackBB: 97,
+      facingBetBB: 0,
+      isIP: true,
+      profile: 'gto',
+    })
+
+    const totalFreq = res.actions.reduce((acc, a) => acc + a.frequency, 0)
+    expect(totalFreq).toBeCloseTo(100, 0)
+    expect(res.heroEquity).toBeGreaterThan(90)
+    expect(res.bestAction.evBB).toBeGreaterThan(4)
+  })
+})

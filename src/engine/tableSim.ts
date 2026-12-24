@@ -1,0 +1,1021 @@
+import { CardId, Combo, normalizeComboLabel } from './cards'
+import { EquityResult, calculateEquity } from './equity'
+import { HAND_CATEGORY_NAMES, evaluateCards, scoreCategory } from './evaluator'
+import {
+  ActionFrequencies,
+  Position,
+  SpotType,
+  StrategyProfile,
+  TableFormat,
+  generatePreflopSolution,
+} from './preflopGto'
+import { PostflopSolution, solvePostflopSpot } from './postflopSolver'
+import {
+  ActionKind,
+  cloneRange,
+  createFullRange,
+  narrowPostflopRange,
+  narrowPreflopRange,
+  nearestStackBucket,
+} from './rangeNarrowing'
+import { WeightedRange, rangeStats } from './rangeParser'
+
+export type Street = 'preflop' | 'flop' | 'turn' | 'river' | 'showdown'
+
+export type BotPersonaId = 'gto_pro' | 'nit_rock' | 'lag_shark' | 'calling_station' | 'maniac'
+
+export interface BotPersona {
+  id: BotPersonaId
+  name: string
+  subtitle: string
+  profile: StrategyProfile
+  avatar: string
+  badgeColor: string
+  styleNote: string
+}
+
+export const BOT_PERSONAS: Record<BotPersonaId, BotPersona> = {
+  gto_pro: {
+    id: 'gto_pro',
+    name: 'AlphaGTO',
+    subtitle: '均衡求解器型',
+    profile: 'gto',
+    avatar: '🤖',
+    badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+    styleNote: '严格按 GTO 频率平衡价值与诈唬，难以剥削。',
+  },
+  nit_rock: {
+    id: 'nit_rock',
+    name: '老岩石 Nit',
+    subtitle: '紧弱保守型',
+    profile: 'tight',
+    avatar: '🪨',
+    badgeColor: 'bg-slate-500/25 text-slate-300 border-slate-500/40',
+    styleNote: '入池极紧、很少诈唬、面对持续施压容易过度弃牌。',
+  },
+  lag_shark: {
+    id: 'lag_shark',
+    name: '深海鲨鱼 LAG',
+    subtitle: '松凶压迫型',
+    profile: 'lag',
+    avatar: '🦈',
+    badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
+    styleNote: '高频偷盲、宽范围 3-Bet、翻后高频半诈唬与超池施压。',
+  },
+  calling_station: {
+    id: 'calling_station',
+    name: '跟注站鱼王',
+    subtitle: '宽松跟注型',
+    profile: 'exploit_station',
+    avatar: '🐟',
+    badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
+    styleNote: '极度讨厌弃牌，拿任意对子或听牌都爱跟到底，怕线性重注。',
+  },
+  maniac: {
+    id: 'maniac',
+    name: '疯狂推土机',
+    subtitle: '高频激进型',
+    profile: 'exploit_nit',
+    avatar: '🔥',
+    badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+    styleNote: '极高加注与持续下注率，经常用阻断牌与空气发起猛攻。',
+  },
+}
+
+export interface PlayerSeat {
+  id: number
+  name: string
+  isHero: boolean
+  persona?: BotPersona
+  position: Position
+  stack: number // BB remaining
+  committed: number // BB put in current street
+  totalInvested: number // BB put in entire hand
+  cards: Combo
+  folded: boolean
+  allIn: boolean
+  actedThisStreet: boolean
+  lastActionText: string
+  range: WeightedRange
+}
+
+export interface HandLogEntry {
+  step: number
+  street: Street
+  actorName: string
+  position: Position
+  isHero: boolean
+  action: ActionKind
+  amountBB: number
+  potAfterBB: number
+  rangePctAfter: number
+  note: string
+}
+
+export interface DecisionFeedback {
+  step: number
+  street: Street
+  chosenLabel: string
+  gtoBestLabel: string
+  gtoFreqOfChosen: number // 0..100
+  evLossBB: number
+  grade: '最佳 (GTO)' | '可行混合' | '偏离 (Inaccuracy)' | '严重失误 (Blunder)'
+  explanation: string
+}
+
+export interface LiveGtoAdvice {
+  street: Street
+  heroHandEquity: EquityResult | null // Hero hand vs primary villain range
+  rangeVsRangeEquity: EquityResult | null // Hero perceived range vs villain range
+  preflopAdvice?: {
+    spot: SpotType
+    handLabel: string
+    freq: ActionFrequencies
+    matrix: Record<string, ActionFrequencies>
+    recommendedSizing: string
+    actionLabels: { allin: string; raise: string; call: string; fold: string }
+  }
+  postflopAdvice?: PostflopSolution
+  primaryVillainId: number | null
+  potOddsPct: number
+  mdfPct: number
+  spr: number
+}
+
+export interface SimSettings {
+  mode: 'hu' | '6max'
+  startingStackBB: number
+  botLineup: BotPersonaId[] // 1 for HU, up to 5 for 6max
+  revealBotCards: boolean
+  coachProfile: StrategyProfile
+}
+
+export interface GameState {
+  handNumber: number
+  mode: 'hu' | '6max'
+  tableFormat: TableFormat
+  deck: CardId[]
+  board: CardId[]
+  street: Street
+  pot: number
+  currentBet: number
+  minRaiseTo: number
+  preflopRaises: number
+  buttonIndex: number
+  activeSeatIndex: number // -1 when hand ended
+  players: PlayerSeat[]
+  logs: HandLogEntry[]
+  feedbacks: DecisionFeedback[]
+  winnerSummary: string | null
+  winners: number[]
+  heroNetBB: number
+  liveAdvice: LiveGtoAdvice | null
+}
+
+function shuffledDeck(): CardId[] {
+  const d: CardId[] = Array.from({ length: 52 }, (_, i) => i)
+  for (let i = d.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[d[i], d[j]] = [d[j], d[i]]
+  }
+  return d
+}
+
+function assignPositions(count: number, buttonIndex: number): Position[] {
+  const huOrder: Position[] = ['BTN', 'BB']
+  const sixOrder: Position[] = ['BTN', 'SB', 'BB', 'UTG', 'HJ', 'CO']
+  const template = count === 2 ? huOrder : sixOrder
+  const out: Position[] = new Array(count)
+  for (let offset = 0; offset < count; offset++) {
+    out[(buttonIndex + offset) % count] = template[offset]
+  }
+  return out
+}
+
+function findSeatByPosition(players: PlayerSeat[], pos: Position): number {
+  return players.findIndex((p) => p.position === pos)
+}
+
+function inferPreflopSpot(preflopRaises: number, pos: Position, mode: 'hu' | '6max'): SpotType {
+  if (preflopRaises === 0) {
+    if (pos === 'SB' || (mode === 'hu' && pos === 'BTN')) return 'SB_VS_BB'
+    return 'RFI'
+  }
+  if (preflopRaises === 1) return 'VS_RFI'
+  if (preflopRaises === 2) return 'VS_3BET'
+  return 'VS_4BET'
+}
+
+export function startNewHand(
+  settings: SimSettings,
+  prevHandNumber = 0,
+  prevButtonIndex = -1,
+  prevHeroNetBB = 0,
+): GameState {
+  const seatCount = settings.mode === 'hu' ? 2 : 6
+  const buttonIndex = (prevButtonIndex + 1) % seatCount
+  const positions = assignPositions(seatCount, buttonIndex)
+  const deck = shuffledDeck()
+  let ptr = 0
+
+  const defaultSixBots: BotPersonaId[] = [
+    'gto_pro',
+    'lag_shark',
+    'calling_station',
+    'nit_rock',
+    'maniac',
+  ]
+
+  const players: PlayerSeat[] = []
+  for (let i = 0; i < seatCount; i++) {
+    const isHero = i === 0
+    const botId =
+      settings.botLineup[i - 1] ?? defaultSixBots[(i - 1) % defaultSixBots.length]
+    const persona = isHero ? undefined : BOT_PERSONAS[botId]
+    const cards: Combo = [deck[ptr++], deck[ptr++]]
+
+    players.push({
+      id: i,
+      name: isHero ? 'You (Hero)' : persona!.name,
+      isHero,
+      persona,
+      position: positions[i],
+      stack: settings.startingStackBB,
+      committed: 0,
+      totalInvested: 0,
+      cards,
+      folded: false,
+      allIn: false,
+      actedThisStreet: false,
+      lastActionText: '',
+      range: createFullRange(),
+    })
+  }
+
+  // Post blinds: HU -> BTN posts SB (0.5BB), BB posts 1BB; 6-max -> SB 0.5BB, BB 1BB
+  const sbIdx = settings.mode === 'hu' ? findSeatByPosition(players, 'BTN') : findSeatByPosition(players, 'SB')
+  const bbIdx = findSeatByPosition(players, 'BB')
+
+  const postBlind = (idx: number, amount: number, label: string) => {
+    const p = players[idx]
+    const actual = Math.min(p.stack, amount)
+    p.stack = roundBB(p.stack - actual)
+    p.committed = roundBB(actual)
+    p.totalInvested = roundBB(actual)
+    if (p.stack <= 0.001) p.allIn = true
+    p.lastActionText = label
+    return actual
+  }
+
+  const sbPosted = postBlind(sbIdx, 0.5, 'SB 0.5BB')
+  const bbPosted = postBlind(bbIdx, 1.0, 'BB 1BB')
+  const pot = roundBB(sbPosted + bbPosted)
+
+  // Preflop first to act: HU -> BTN (SB); 6-max -> UTG (left of BB)
+  const firstToAct = settings.mode === 'hu' ? sbIdx : (bbIdx + 1) % seatCount
+
+  const state: GameState = {
+    handNumber: prevHandNumber + 1,
+    mode: settings.mode,
+    tableFormat: settings.mode === 'hu' ? 'hu' : '6max',
+    deck: deck.slice(ptr),
+    board: [],
+    street: 'preflop',
+    pot,
+    currentBet: 1.0,
+    minRaiseTo: 2.0,
+    preflopRaises: 0,
+    buttonIndex,
+    activeSeatIndex: firstToAct,
+    players,
+    logs: [],
+    feedbacks: [],
+    winnerSummary: null,
+    winners: [],
+    heroNetBB: prevHeroNetBB,
+    liveAdvice: null,
+  }
+
+  state.liveAdvice = computeLiveAdvice(state, settings.coachProfile)
+  return state
+}
+
+function roundBB(v: number): number {
+  return Math.round(v * 100) / 100
+}
+
+export function getActiveContenders(state: GameState): PlayerSeat[] {
+  return state.players.filter((p) => !p.folded)
+}
+
+export function getPrimaryVillain(state: GameState): PlayerSeat | null {
+  const contenders = state.players.filter((p) => !p.folded && !p.isHero)
+  if (contenders.length === 0) return null
+  // Prefer the villain with largest investment (aggressor / main opponent)
+  return contenders.reduce((best, cur) => (cur.totalInvested > best.totalInvested ? cur : best), contenders[0])
+}
+
+/**
+ * Computes real-time GTO advice, Hero equity vs primary villain's live narrowed range,
+ * and Range vs Range equity on every decision point.
+ */
+export function computeLiveAdvice(
+  state: GameState,
+  coachProfile: StrategyProfile = 'gto',
+): LiveGtoAdvice | null {
+  const hero = state.players[0]
+  const villain = getPrimaryVillain(state)
+  if (!hero || hero.folded || !villain) {
+    return null
+  }
+
+  const toCall = Math.max(0, roundBB(state.currentBet - hero.committed))
+  const effStack = Math.max(0.5, Math.min(hero.stack, villain.stack))
+  const spr = roundBB(effStack / Math.max(1, state.pot))
+  const potOddsPct = toCall > 0 ? roundBB((toCall / (state.pot + toCall)) * 100) : 0
+  const mdfPct = toCall > 0 ? roundBB((state.pot / (state.pot + toCall)) * 100) : 100
+
+  const heroHandEquity = calculateEquity({
+    heroHand: hero.cards,
+    villainRange: villain.range,
+    board: state.board,
+    iterations: state.street === 'preflop' ? 3500 : 4500,
+  })
+
+  const rangeVsRangeEquity = calculateEquity({
+    heroRange: hero.range,
+    villainRange: villain.range,
+    board: state.board,
+    iterations: 2200,
+  })
+
+  if (state.street === 'preflop') {
+    const spot = inferPreflopSpot(state.preflopRaises, hero.position, state.mode)
+    const sol = generatePreflopSolution({
+      tableFormat: state.tableFormat,
+      position: hero.position,
+      villainPosition: villain.position,
+      spot,
+      stackBB: nearestStackBucket(effStack + hero.committed),
+      profile: coachProfile,
+      ante: false,
+    })
+    const handLabel = normalizeComboLabel(hero.cards[0], hero.cards[1])
+    return {
+      street: 'preflop',
+      heroHandEquity,
+      rangeVsRangeEquity,
+      preflopAdvice: {
+        spot,
+        handLabel,
+        freq: sol.matrix[handLabel],
+        matrix: sol.matrix,
+        recommendedSizing: sol.summary.recommendedSizing,
+        actionLabels: sol.actionLabels,
+      },
+      primaryVillainId: villain.id,
+      potOddsPct,
+      mdfPct,
+      spr,
+    }
+  }
+
+  if (state.board.length >= 3 && state.street !== 'showdown') {
+    const isIP = isHeroInPositionPostflop(state, hero.id, villain.id)
+    const postflopAdvice = solvePostflopSpot({
+      heroHand: hero.cards,
+      villainRange: villain.range,
+      board: state.board,
+      potBB: state.pot,
+      effectiveStackBB: effStack,
+      facingBetBB: toCall,
+      isIP,
+      profile: coachProfile,
+    })
+    return {
+      street: state.street,
+      heroHandEquity,
+      rangeVsRangeEquity,
+      postflopAdvice,
+      primaryVillainId: villain.id,
+      potOddsPct,
+      mdfPct,
+      spr,
+    }
+  }
+
+  return {
+    street: state.street,
+    heroHandEquity,
+    rangeVsRangeEquity,
+    primaryVillainId: villain.id,
+    potOddsPct,
+    mdfPct,
+    spr,
+  }
+}
+
+function isHeroInPositionPostflop(state: GameState, heroId: number, villainId: number): boolean {
+  const n = state.players.length
+  // Postflop order starts at (buttonIndex + 1) % n and ends at buttonIndex
+  const orderOf = (seatId: number) => (seatId - (state.buttonIndex + 1) + n) % n
+  return orderOf(heroId) > orderOf(villainId)
+}
+
+export interface LegalActionOption {
+  kind: ActionKind
+  label: string
+  targetTotalBB: number // Total committed on this street after action
+  extraCostBB: number
+}
+
+export function getLegalActions(state: GameState): LegalActionOption[] {
+  if (state.activeSeatIndex < 0 || state.street === 'showdown') return []
+  const p = state.players[state.activeSeatIndex]
+  if (!p || p.folded || p.allIn) return []
+
+  const toCall = Math.max(0, roundBB(state.currentBet - p.committed))
+  const maxTotal = roundBB(p.committed + p.stack)
+  const opts: LegalActionOption[] = []
+
+  if (toCall > 0.001) {
+    opts.push({ kind: 'fold', label: '弃牌 Fold', targetTotalBB: p.committed, extraCostBB: 0 })
+    const callCost = Math.min(p.stack, toCall)
+    const isCallAllIn = callCost >= p.stack - 0.01
+    opts.push({
+      kind: isCallAllIn ? 'allin' : 'call',
+      label: isCallAllIn ? `全下跟注 (${callCost.toFixed(1)}BB)` : `跟注 ${callCost.toFixed(1)}BB`,
+      targetTotalBB: roundBB(p.committed + callCost),
+      extraCostBB: roundBB(callCost),
+    })
+
+    // Raise options if stack allows
+    if (maxTotal > state.currentBet + 0.2) {
+      const potAfterCall = state.pot + toCall
+      const presets =
+        state.street === 'preflop'
+          ? [
+              { tag: '2.5x', to: roundBB(Math.max(state.minRaiseTo, state.currentBet * 2.5)) },
+              { tag: '3.2x', to: roundBB(Math.max(state.minRaiseTo, state.currentBet * 3.2)) },
+            ]
+          : [
+              { tag: '加注 2.5x', to: roundBB(Math.max(state.minRaiseTo, state.currentBet * 2.5)) },
+              { tag: '满池加注', to: roundBB(Math.max(state.minRaiseTo, state.currentBet + potAfterCall)) },
+            ]
+
+      const seen = new Set<number>()
+      for (const pr of presets) {
+        if (pr.to < maxTotal - 0.5 && !seen.has(pr.to)) {
+          seen.add(pr.to)
+          opts.push({
+            kind: 'raise',
+            label: `${pr.tag} (${pr.to.toFixed(1)}BB)`,
+            targetTotalBB: pr.to,
+            extraCostBB: roundBB(pr.to - p.committed),
+          })
+        }
+      }
+      opts.push({
+        kind: 'allin',
+        label: `All-in (${maxTotal.toFixed(1)}BB)`,
+        targetTotalBB: maxTotal,
+        extraCostBB: p.stack,
+      })
+    }
+  } else {
+    // Facing 0 bet: Check / Bet sizes / All-in
+    opts.push({ kind: 'check', label: '过牌 Check', targetTotalBB: p.committed, extraCostBB: 0 })
+
+    const betSizes =
+      state.street === 'preflop'
+        ? [
+            { tag: 'Open 2.5BB', size: 2.5 },
+            { tag: 'Open 3.0BB', size: 3.0 },
+          ]
+        : [
+            { tag: '下注 33%', size: roundBB(Math.max(1, state.pot * 0.33)) },
+            { tag: '下注 50%', size: roundBB(Math.max(1, state.pot * 0.5)) },
+            { tag: '下注 75%', size: roundBB(Math.max(1, state.pot * 0.75)) },
+            { tag: '超池 125%', size: roundBB(Math.max(1, state.pot * 1.25)) },
+          ]
+
+    const seen = new Set<number>()
+    for (const bs of betSizes) {
+      const target = roundBB(p.committed + bs.size)
+      if (target < maxTotal - 0.5 && !seen.has(target)) {
+        seen.add(target)
+        opts.push({
+          kind: 'bet',
+          label: `${bs.tag} (${bs.size.toFixed(1)}BB)`,
+          targetTotalBB: target,
+          extraCostBB: bs.size,
+        })
+      }
+    }
+    if (p.stack > 0.1) {
+      opts.push({
+        kind: 'allin',
+        label: `All-in (${p.stack.toFixed(1)}BB)`,
+        targetTotalBB: maxTotal,
+        extraCostBB: p.stack,
+      })
+    }
+  }
+
+  return opts
+}
+
+function evaluateHeroDecision(
+  state: GameState,
+  chosen: LegalActionOption,
+): DecisionFeedback | null {
+  const advice = state.liveAdvice
+  if (!advice) return null
+
+  const step = state.logs.length + 1
+
+  if (state.street === 'preflop' && advice.preflopAdvice) {
+    const f = advice.preflopAdvice.freq
+    const freqs = [
+      { kind: 'allin' as const, label: advice.preflopAdvice.actionLabels.allin, pct: f.allin * 100 },
+      { kind: 'raise' as const, label: advice.preflopAdvice.actionLabels.raise, pct: f.raise * 100 },
+      { kind: 'call' as const, label: advice.preflopAdvice.actionLabels.call, pct: f.call * 100 },
+      { kind: 'fold' as const, label: advice.preflopAdvice.actionLabels.fold, pct: f.fold * 100 },
+    ].sort((a, b) => b.pct - a.pct)
+
+    const best = freqs[0]
+    let chosenFreq = 0
+    if (chosen.kind === 'allin') chosenFreq = f.allin * 100
+    else if (chosen.kind === 'raise' || chosen.kind === 'bet') chosenFreq = (f.raise + f.allin * 0.25) * 100
+    else if (chosen.kind === 'call' || chosen.kind === 'check') chosenFreq = f.call * 100
+    else chosenFreq = f.fold * 100
+
+    const diff = Math.max(0, best.pct - chosenFreq)
+    const evLossBB = roundBB((diff / 100) * Math.max(0.4, Math.abs(f.ev) * 0.55 + 0.35))
+    const grade: DecisionFeedback['grade'] =
+      chosenFreq >= 50 || diff <= 15
+        ? '最佳 (GTO)'
+        : chosenFreq >= 20
+          ? '可行混合'
+          : chosenFreq >= 5
+            ? '偏离 (Inaccuracy)'
+            : '严重失误 (Blunder)'
+
+    return {
+      step,
+      street: 'preflop',
+      chosenLabel: chosen.label,
+      gtoBestLabel: `${best.label} (${best.pct.toFixed(0)}%)`,
+      gtoFreqOfChosen: Math.round(chosenFreq),
+      evLossBB,
+      grade,
+      explanation: `翻前 ${advice.preflopAdvice.handLabel} 在 ${advice.preflopAdvice.spot} 场景下的 GTO 建议：${best.label} ${best.pct.toFixed(0)}%。`,
+    }
+  }
+
+  if (advice.postflopAdvice) {
+    const acts = advice.postflopAdvice.actions
+    const best = advice.postflopAdvice.bestAction
+
+    // Map chosen option to closest solver action
+    let matched = acts[acts.length - 1]
+    if (chosen.kind === 'fold') {
+      matched = acts.find((a) => a.id === 'fold') ?? matched
+    } else if (chosen.kind === 'check') {
+      matched = acts.find((a) => a.id === 'check') ?? matched
+    } else if (chosen.kind === 'call') {
+      matched = acts.find((a) => a.id === 'call') ?? matched
+    } else {
+      // Closest bet/raise size
+      const aggressive = acts.filter(
+        (a) => a.id.startsWith('bet') || a.id.startsWith('raise'),
+      )
+      if (aggressive.length > 0) {
+        matched = aggressive.reduce((prev, cur) =>
+          Math.abs(cur.sizeBB - chosen.extraCostBB) < Math.abs(prev.sizeBB - chosen.extraCostBB)
+            ? cur
+            : prev,
+        )
+      }
+    }
+
+    const evLossBB = roundBB(Math.max(0, best.evBB - matched.evBB))
+    const grade: DecisionFeedback['grade'] =
+      evLossBB <= 0.15 || matched.frequency >= 40
+        ? '最佳 (GTO)'
+        : evLossBB <= 0.5 || matched.frequency >= 15
+          ? '可行混合'
+          : evLossBB <= 1.2
+            ? '偏离 (Inaccuracy)'
+            : '严重失误 (Blunder)'
+
+    return {
+      step,
+      street: state.street,
+      chosenLabel: chosen.label,
+      gtoBestLabel: `${best.label} (${best.frequency.toFixed(0)}%)`,
+      gtoFreqOfChosen: Math.round(matched.frequency),
+      evLossBB,
+      grade,
+      explanation: `${matched.reasoning}（估算 EV 差值 -${evLossBB.toFixed(2)}BB）`,
+    }
+  }
+
+  return null
+}
+
+/**
+ * Applies a player action, dynamically narrows that player's 13x13 range,
+ * advances street/showdown if betting round closes, and recomputes live GTO & equity.
+ */
+export function applyAction(
+  prevState: GameState,
+  option: LegalActionOption,
+  coachProfile: StrategyProfile = 'gto',
+): GameState {
+  if (prevState.activeSeatIndex < 0 || prevState.street === 'showdown') return prevState
+
+  const players = prevState.players.map((p) => ({
+    ...p,
+    range: cloneRange(p.range),
+  }))
+  const actor = players[prevState.activeSeatIndex]
+  const logs = [...prevState.logs]
+  const feedbacks = [...prevState.feedbacks]
+
+  // Record GTO coaching feedback before mutating if actor is Hero
+  if (actor.isHero) {
+    const fb = evaluateHeroDecision(prevState, option)
+    if (fb) feedbacks.push(fb)
+  }
+
+  const villainRef = getPrimaryVillain(prevState)
+  const actorProfile: StrategyProfile = actor.isHero
+    ? coachProfile
+    : (actor.persona?.profile ?? 'gto')
+
+  // Apply chip movement
+  let pot = prevState.pot
+  let currentBet = prevState.currentBet
+  let minRaiseTo = prevState.minRaiseTo
+  let preflopRaises = prevState.preflopRaises
+  const betBefore = currentBet
+
+  if (option.kind === 'fold') {
+    actor.folded = true
+    actor.actedThisStreet = true
+    actor.lastActionText = 'Fold'
+  } else if (option.kind === 'check') {
+    actor.actedThisStreet = true
+    actor.lastActionText = 'Check'
+  } else {
+    const pay = Math.min(actor.stack, Math.max(0, roundBB(option.targetTotalBB - actor.committed)))
+    actor.stack = roundBB(actor.stack - pay)
+    actor.committed = roundBB(actor.committed + pay)
+    actor.totalInvested = roundBB(actor.totalInvested + pay)
+    pot = roundBB(pot + pay)
+    actor.actedThisStreet = true
+
+    if (actor.stack <= 0.001) {
+      actor.allIn = true
+    }
+
+    if (actor.committed > currentBet + 0.001) {
+      const raiseDelta = actor.committed - currentBet
+      minRaiseTo = roundBB(actor.committed + Math.max(1, raiseDelta))
+      currentBet = actor.committed
+      if (prevState.street === 'preflop') preflopRaises++
+      // Other non-folded, non-allin players need to act again
+      for (const other of players) {
+        if (other.id !== actor.id && !other.folded && !other.allIn) {
+          other.actedThisStreet = false
+        }
+      }
+      actor.lastActionText = actor.allIn
+        ? `All-in ${actor.committed.toFixed(1)}BB`
+        : option.kind === 'bet'
+          ? `Bet ${pay.toFixed(1)}BB`
+          : `Raise ${actor.committed.toFixed(1)}BB`
+    } else {
+      actor.lastActionText = actor.allIn
+        ? `All-in Call ${pay.toFixed(1)}BB`
+        : `Call ${pay.toFixed(1)}BB`
+    }
+  }
+
+  // Dynamically narrow actor's perceived 13x13 range!
+  if (prevState.street === 'preflop') {
+    const spot = inferPreflopSpot(prevState.preflopRaises, actor.position, prevState.mode)
+    actor.range = narrowPreflopRange({
+      prior: actor.range,
+      action: option.kind,
+      position: actor.position,
+      villainPosition: villainRef?.position ?? 'BB',
+      spot,
+      tableFormat: prevState.tableFormat,
+      stackBB: actor.stack + actor.totalInvested,
+      profile: actorProfile,
+    })
+  } else {
+    const betToPot =
+      option.kind === 'call'
+        ? Math.max(0, betBefore - (actor.committed - option.extraCostBB)) / Math.max(1, prevState.pot)
+        : option.extraCostBB / Math.max(1, prevState.pot)
+    actor.range = narrowPostflopRange({
+      prior: actor.range,
+      board: prevState.board,
+      action: option.kind,
+      betToPot,
+      profile: actorProfile,
+    })
+  }
+
+  const rStats = rangeStats(actor.range)
+  logs.push({
+    step: logs.length + 1,
+    street: prevState.street,
+    actorName: actor.name,
+    position: actor.position,
+    isHero: actor.isHero,
+    action: option.kind,
+    amountBB: option.extraCostBB,
+    potAfterBB: pot,
+    rangePctAfter: roundBB(rStats.percent),
+    note:
+      option.kind === 'fold'
+        ? '弃牌退出底池'
+        : `范围动态收缩至 ${rStats.percent.toFixed(1)}% (${Math.round(rStats.combos)} combos)`,
+  })
+
+  const nextState: GameState = {
+    ...prevState,
+    players,
+    pot,
+    currentBet,
+    minRaiseTo,
+    preflopRaises,
+    logs,
+    feedbacks,
+  }
+
+  // Check if only 1 player remains (everyone else folded)
+  const alive = players.filter((p) => !p.folded)
+  if (alive.length === 1) {
+    const winner = alive[0]
+    winner.stack = roundBB(winner.stack + pot)
+    const hero = players[0]
+    const heroDelta = winner.isHero ? roundBB(pot - hero.totalInvested) : roundBB(-hero.totalInvested)
+    nextState.street = 'showdown'
+    nextState.activeSeatIndex = -1
+    nextState.winners = [winner.id]
+    nextState.winnerSummary = `${winner.name} (${winner.position}) 逼退所有对手，赢得 ${pot.toFixed(1)}BB 底池！`
+    nextState.heroNetBB = roundBB(prevState.heroNetBB + heroDelta)
+    nextState.liveAdvice = null
+    return nextState
+  }
+
+  // Find next player to act on this street
+  const nextActorIdx = findNextActor(nextState, prevState.activeSeatIndex)
+  if (nextActorIdx !== -1) {
+    nextState.activeSeatIndex = nextActorIdx
+    nextState.liveAdvice = computeLiveAdvice(nextState, coachProfile)
+    return nextState
+  }
+
+  // Street completed -> advance to next street or run out all-in showdown
+  return advanceStreetOrShowdown(nextState, coachProfile)
+}
+
+function findNextActor(state: GameState, fromIdx: number): number {
+  const n = state.players.length
+  for (let offset = 1; offset <= n; offset++) {
+    const idx = (fromIdx + offset) % n
+    const p = state.players[idx]
+    if (!p.folded && !p.allIn && (!p.actedThisStreet || p.committed < state.currentBet - 0.001)) {
+      return idx
+    }
+  }
+  return -1
+}
+
+function advanceStreetOrShowdown(state: GameState, coachProfile: StrategyProfile): GameState {
+  const deck = [...state.deck]
+  const board = [...state.board]
+  const players = state.players
+
+  // Reset street bets
+  for (const p of players) {
+    p.committed = 0
+    p.actedThisStreet = false
+    if (!p.folded && !p.allIn) p.lastActionText = ''
+  }
+
+  const canBetCount = players.filter((p) => !p.folded && !p.allIn).length
+
+  // If fewer than 2 players can still bet, deal remaining board cards and go straight to showdown
+  if (canBetCount <= 1 || state.street === 'river') {
+    while (board.length < 5 && deck.length > 0) {
+      board.push(deck.shift()!)
+    }
+    return resolveShowdown({ ...state, deck, board })
+  }
+
+  let nextStreet: Street = 'flop'
+  if (state.street === 'preflop') {
+    board.push(deck.shift()!, deck.shift()!, deck.shift()!)
+    nextStreet = 'flop'
+  } else if (state.street === 'flop') {
+    board.push(deck.shift()!)
+    nextStreet = 'turn'
+  } else if (state.street === 'turn') {
+    board.push(deck.shift()!)
+    nextStreet = 'river'
+  }
+
+  // Postflop first actor is first non-folded non-allin left of button
+  const n = players.length
+  let firstActor = -1
+  for (let offset = 1; offset <= n; offset++) {
+    const idx = (state.buttonIndex + offset) % n
+    if (!players[idx].folded && !players[idx].allIn) {
+      firstActor = idx
+      break
+    }
+  }
+
+  const advanced: GameState = {
+    ...state,
+    deck,
+    board,
+    street: nextStreet,
+    currentBet: 0,
+    minRaiseTo: 1,
+    activeSeatIndex: firstActor,
+  }
+
+  advanced.liveAdvice = computeLiveAdvice(advanced, coachProfile)
+  return advanced
+}
+
+function resolveShowdown(state: GameState): GameState {
+  const contenders = state.players.filter((p) => !p.folded)
+  let bestScore = -1
+  let winners: PlayerSeat[] = []
+
+  for (const p of contenders) {
+    const score = evaluateCards([p.cards[0], p.cards[1], ...state.board])
+    if (score > bestScore) {
+      bestScore = score
+      winners = [p]
+    } else if (score === bestScore) {
+      winners.push(p)
+    }
+  }
+
+  const share = roundBB(state.pot / winners.length)
+  for (const w of winners) {
+    w.stack = roundBB(w.stack + share)
+  }
+
+  const hero = state.players[0]
+  const heroWon = winners.some((w) => w.isHero)
+  const heroDelta = heroWon
+    ? roundBB(share - hero.totalInvested)
+    : roundBB(-hero.totalInvested)
+
+  const catName = HAND_CATEGORY_NAMES[scoreCategory(bestScore)]
+  const names = winners.map((w) => `${w.name} (${w.position})`).join(' & ')
+  const summary =
+    winners.length > 1
+      ? `平分底池！${names} 以「${catName}」各分得 ${share.toFixed(1)}BB。`
+      : `摊牌结算：${names} 以「${catName}」赢得 ${state.pot.toFixed(1)}BB 底池！`
+
+  return {
+    ...state,
+    street: 'showdown',
+    activeSeatIndex: -1,
+    winners: winners.map((w) => w.id),
+    winnerSummary: summary,
+    heroNetBB: roundBB(state.heroNetBB + heroDelta),
+    liveAdvice: null,
+  }
+}
+
+/**
+ * Selects a realistic action for the active bot using its StrategyProfile + GTO/CFR solver.
+ */
+export function chooseBotAction(state: GameState): LegalActionOption {
+  const options = getLegalActions(state)
+  if (options.length <= 1) return options[0]
+
+  const bot = state.players[state.activeSeatIndex]
+  const profile: StrategyProfile = bot.persona?.profile ?? 'gto'
+  const personaId = bot.persona?.id ?? 'gto_pro'
+  const handLabel = normalizeComboLabel(bot.cards[0], bot.cards[1])
+  const toCall = Math.max(0, roundBB(state.currentBet - bot.committed))
+
+  // Reference main opponent (Hero if alive, else another contender)
+  const opp =
+    state.players.find((p) => !p.folded && p.id !== bot.id && p.isHero) ??
+    state.players.find((p) => !p.folded && p.id !== bot.id)
+
+  const r = Math.random()
+
+  if (state.street === 'preflop') {
+    const spot = inferPreflopSpot(state.preflopRaises, bot.position, state.mode)
+    const sol = generatePreflopSolution({
+      tableFormat: state.tableFormat,
+      position: bot.position,
+      villainPosition: opp?.position ?? 'BB',
+      spot,
+      stackBB: nearestStackBucket(bot.stack + bot.totalInvested),
+      profile,
+      ante: false,
+    })
+    const f = sol.matrix[handLabel]
+    let pAllin = f.allin
+    let pRaise = f.raise
+    let pCall = f.call
+
+    // Personality flair
+    if (personaId === 'calling_station' && toCall > 0) {
+      pCall = Math.min(0.95, pCall + f.fold * 0.45)
+    } else if (personaId === 'maniac') {
+      pRaise = Math.min(0.92, pRaise + f.call * 0.45 + f.fold * 0.25)
+    }
+
+    const total = pAllin + pRaise + pCall + f.fold
+    const roll = r * Math.max(1, total)
+
+    const pickByKind = (kinds: ActionKind[]): LegalActionOption | undefined =>
+      options.find((o) => kinds.includes(o.kind))
+
+    if (roll < pAllin) {
+      return pickByKind(['allin', 'raise', 'bet', 'call']) ?? options[0]
+    }
+    if (roll < pAllin + pRaise) {
+      const raises = options.filter((o) => o.kind === 'raise' || o.kind === 'bet')
+      if (raises.length > 0) return raises[Math.floor(Math.random() * raises.length)]
+      return pickByKind(['allin', 'call', 'check']) ?? options[0]
+    }
+    if (roll < pAllin + pRaise + pCall) {
+      return pickByKind(['call', 'check']) ?? options[0]
+    }
+    return pickByKind(['check', 'fold']) ?? options[0]
+  }
+
+  // Postflop: run CFR solver from bot's perspective against opponent's perceived range
+  const effStack = Math.max(1, Math.min(bot.stack, opp?.stack ?? bot.stack))
+  const isIP = opp ? isHeroInPositionPostflop(state, bot.id, opp.id) : true
+  const sol = solvePostflopSpot({
+    heroHand: bot.cards,
+    villainRange: opp?.range ?? createFullRange(),
+    board: state.board,
+    potBB: state.pot,
+    effectiveStackBB: effStack,
+    facingBetBB: toCall,
+    isIP,
+    profile,
+  })
+
+  // Sample from solver mixed frequencies (with persona tweaks)
+  const weighted = sol.actions.map((a) => {
+    let w = a.frequency
+    if (personaId === 'calling_station' && a.id === 'call') w += 35
+    if (personaId === 'calling_station' && a.id === 'fold') w *= 0.35
+    if (personaId === 'maniac' && (a.id.startsWith('bet') || a.id.startsWith('raise'))) w += 25
+    if (personaId === 'nit_rock' && a.id === 'fold' && toCall > 0) w += 18
+    return { act: a, w: Math.max(0, w) }
+  })
+
+  const sumW = weighted.reduce((acc, x) => acc + x.w, 0)
+  let pick = weighted[0].act
+  if (sumW > 0) {
+    let acc = 0
+    const target = r * sumW
+    for (const item of weighted) {
+      acc += item.w
+      if (target <= acc) {
+        pick = item.act
+        break
+      }
+    }
+  }
+
+  // Map solver line to concrete legal table option
+  if (pick.id === 'fold') return options.find((o) => o.kind === 'fold') ?? options[0]
+  if (pick.id === 'check') return options.find((o) => o.kind === 'check') ?? options[0]
+  if (pick.id === 'call') return options.find((o) => o.kind === 'call' || o.kind === 'allin') ?? options[0]
+
+  const aggressive = options.filter(
+    (o) => o.kind === 'bet' || o.kind === 'raise' || o.kind === 'allin',
+  )
+  if (aggressive.length > 0) {
+    return aggressive.reduce((best, cur) =>
+      Math.abs(cur.extraCostBB - pick.sizeBB) < Math.abs(best.extraCostBB - pick.sizeBB)
+        ? cur
+        : best,
+    )
+  }
+  return options[0]
+}

@@ -5,6 +5,8 @@ import { calculateEquity } from '../engine/equity'
 import { exportRangeString, parseRangeString, rangeStats } from '../engine/rangeParser'
 import { generatePreflopSolution } from '../engine/preflopGto'
 import { solvePostflopSpot } from '../engine/postflopSolver'
+import { createFullRange, narrowPostflopRange, narrowPreflopRange } from '../engine/rangeNarrowing'
+import { applyAction, chooseBotAction, getLegalActions, startNewHand } from '../engine/tableSim'
 
 describe('Poker Evaluator', () => {
   it('ranks hand categories strictly in order', () => {
@@ -217,5 +219,68 @@ describe('Preflop GTO & Postflop Solver', () => {
     expect(totalFreq).toBeCloseTo(100, 0)
     expect(res.heroEquity).toBeGreaterThan(90)
     expect(res.bestAction.evBB).toBeGreaterThan(4)
+  })
+})
+
+describe('Table Simulator & Dynamic Range Narrowing', () => {
+  it('narrows ranges on preflop raise and postflop bet', () => {
+    const full = createFullRange()
+    const preNarrowed = narrowPreflopRange({
+      prior: full,
+      action: 'raise',
+      position: 'UTG',
+      villainPosition: 'BB',
+      spot: 'RFI',
+      tableFormat: '6max',
+      stackBB: 100,
+      profile: 'gto',
+    })
+    const preStats = rangeStats(preNarrowed)
+    expect(preStats.percent).toBeLessThan(35)
+    expect(preNarrowed.AA).toBeGreaterThan(0.9)
+    expect(preNarrowed['72o']).toBeLessThan(0.1)
+
+    const flopNarrowed = narrowPostflopRange({
+      prior: preNarrowed,
+      board: [makeCard('A', 'd'), makeCard('K', 'c'), makeCard('7', 's')],
+      action: 'bet',
+      betToPot: 0.75,
+      profile: 'gto',
+    })
+    expect(rangeStats(flopNarrowed).percent).toBeLessThanOrEqual(preStats.percent)
+    expect(flopNarrowed.AA).toBeGreaterThan(flopNarrowed['22'] ?? 0)
+  })
+
+  it('plays a complete HU hand to showdown with live equity and range updates', () => {
+    let state = startNewHand({
+      mode: 'hu',
+      startingStackBB: 100,
+      botLineup: ['gto_pro'],
+      revealBotCards: false,
+      coachProfile: 'gto',
+    })
+
+    expect(state.players).toHaveLength(2)
+    expect(state.liveAdvice).not.toBeNull()
+    expect(state.liveAdvice?.heroHandEquity?.heroEquity).toBeGreaterThan(0)
+
+    let guard = 0
+    while (state.street !== 'showdown' && guard < 40) {
+      guard++
+      const opts = getLegalActions(state)
+      expect(opts.length).toBeGreaterThan(0)
+      const actor = state.players[state.activeSeatIndex]
+      const chosen = actor.isHero
+        ? (opts.find((o) => o.kind === 'call' || o.kind === 'check') ?? opts[0])
+        : chooseBotAction(state)
+      state = applyAction(state, chosen, 'gto')
+    }
+
+    expect(state.street).toBe('showdown')
+    expect(state.winnerSummary).toBeTruthy()
+    expect(state.logs.length).toBeGreaterThan(0)
+    // Chips conserved: total stacks across both players must equal 200BB
+    const totalChips = state.players.reduce((s, p) => s + p.stack, 0)
+    expect(totalChips).toBeCloseTo(200, 1)
   })
 })

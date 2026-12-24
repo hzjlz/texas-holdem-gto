@@ -4,12 +4,13 @@ import { WeightedRange } from './engine/rangeParser'
 import { PreflopStudio } from './components/PreflopStudio'
 import { EquityPanel } from './components/EquityPanel'
 import { PostflopSolverPanel } from './components/PostflopSolverPanel'
-import { BrainCircuit, Calculator, Grid3X3, Spade } from 'lucide-react'
+import { TableSimulator } from './components/TableSimulator'
+import { BrainCircuit, Calculator, Grid3X3, Spade, Swords } from 'lucide-react'
 
-type TabId = 'preflop' | 'equity' | 'postflop'
+type TabId = 'simulator' | 'preflop' | 'equity' | 'postflop'
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('preflop')
+  const [activeTab, setActiveTab] = useState<TabId>('simulator')
 
   const [preflopConfig, setPreflopConfig] = useState<PreflopConfig>({
     tableFormat: '6max',
@@ -67,8 +68,9 @@ export default function App() {
             </div>
           </div>
 
-          <nav className="flex items-center gap-1 rounded-xl bg-slate-900/90 p-1 ring-1 ring-slate-800">
+          <nav className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-900/90 p-1 ring-1 ring-slate-800">
             {[
+              { id: 'simulator' as const, label: '实战模拟对战', icon: Swords },
               { id: 'preflop' as const, label: '翻前 GTO 范围', icon: Grid3X3 },
               { id: 'equity' as const, label: '胜率预测引擎', icon: Calculator },
               { id: 'postflop' as const, label: '翻后 CFR 求解', icon: BrainCircuit },
@@ -97,6 +99,10 @@ export default function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-[1440px] px-4 py-5 sm:px-6">
+        <div className={activeTab === 'simulator' ? 'block' : 'hidden'}>
+          <TableSimulator />
+        </div>
+
         <div className={activeTab === 'preflop' ? 'block' : 'hidden'}>
           <PreflopStudio
             config={preflopConfig}

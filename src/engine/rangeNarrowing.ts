@@ -343,6 +343,8 @@ export function computeDecisionRangeMatrix(params: {
   tableFormat: TableFormat
   profile: StrategyProfile
   reshoveThreat?: number
+  facingAllInOnly?: boolean
+  raiseEqualsAllIn?: boolean
 }): DecisionRangeMatrix {
   const {
     street,
@@ -357,6 +359,8 @@ export function computeDecisionRangeMatrix(params: {
     tableFormat,
     profile,
     reshoveThreat = 0,
+    facingAllInOnly = false,
+    raiseEqualsAllIn = false,
   } = params
 
   const facingBet = facingBetBB > 0.001
@@ -379,24 +383,50 @@ export function computeDecisionRangeMatrix(params: {
       reshoveThreat,
     })
 
+    const freeCheckOption = !facingBet && position === 'BB'
+    const actionLabels = facingAllInOnly
+      ? { ...sol.actionLabels, call: 'Call 跟注全下' }
+      : raiseEqualsAllIn
+        ? { ...sol.actionLabels, allin: 'All-in / 覆盖全下' }
+        : freeCheckOption
+          ? { ...sol.actionLabels, call: 'Check 免费过牌', fold: 'Fold (不可用)' }
+          : sol.actionLabels
+
     for (const cell of ALL_169_HANDS) {
       const w = actorRange[cell.label] ?? 0
       const f = sol.matrix[cell.label]
+      let allin = f.allin
+      let raise = f.raise
+      let call = f.call
+      let fold = f.fold
+
+      if (facingAllInOnly) {
+        call = Math.round(Math.min(1, f.allin + f.raise + f.call) * 100) / 100
+        allin = 0
+        raise = 0
+      } else if (raiseEqualsAllIn) {
+        allin = Math.round(Math.min(1, f.allin + f.raise) * 100) / 100
+        raise = 0
+      } else if (freeCheckOption) {
+        call = Math.round(Math.min(1, f.call + f.fold) * 100) / 100
+        fold = 0
+      }
+
       cells[cell.label] = {
         weight: w,
-        allin: f.allin,
-        raise: f.raise,
-        call: f.call,
-        fold: f.fold,
+        allin,
+        raise,
+        call,
+        fold,
         ev: f.ev,
       }
       if (w > 0.01) {
         const eff = cell.combos * w
         reachCombos += eff
-        sumAllin += eff * f.allin
-        sumRaise += eff * f.raise
-        sumCall += eff * f.call
-        sumFold += eff * f.fold
+        sumAllin += eff * allin
+        sumRaise += eff * raise
+        sumCall += eff * call
+        sumFold += eff * fold
       }
     }
 
@@ -405,7 +435,7 @@ export function computeDecisionRangeMatrix(params: {
       street: 'preflop',
       facingBet,
       cells,
-      actionLabels: sol.actionLabels,
+      actionLabels,
       totals: {
         reachingCombos: reachCombos,
         reachingPct: (reachCombos / 1326) * 100,
@@ -418,9 +448,12 @@ export function computeDecisionRangeMatrix(params: {
   }
 
   // Postflop 13x13 GTO strategy matrix over actor's reaching range
-  const safePot = Math.max(1, potBB)
-  const spr = Math.max(0.2, effectiveStackBB / safePot)
-  const betToPot = facingBetBB / safePot
+  // Note: potBB from live table already includes facingBetBB when facing a bet
+  const potWithBet = Math.max(1, potBB)
+  const preBetPot = facingBet ? Math.max(1, potWithBet - facingBetBB) : potWithBet
+  const safePot = preBetPot
+  const spr = Math.max(0.2, effectiveStackBB / potWithBet)
+  const betToPot = facingBetBB / preBetPot
   const boardMask = cardsToMask(board)
 
   const bluffMod =
@@ -496,8 +529,9 @@ export function computeDecisionRangeMatrix(params: {
       ev = safePot * (s * 0.95 + d * 0.22 - 0.15)
     } else {
       // Facing a bet: Heavy Raise/Jam (allin), Raise (raise), Call (call), Fold (fold)
-      const potOdds = facingBetBB / (safePot + facingBetBB * 2)
-      const callThresh = Math.min(0.65, potOdds * 1.15 + betToPot * 0.12) / looseCallMod
+      const callCost = Math.min(effectiveStackBB, facingBetBB)
+      const potOdds = callCost / (potWithBet + callCost)
+      const callThresh = Math.min(0.68, potOdds * 1.15 + betToPot * 0.12) / looseCallMod
 
       if (s >= 0.82) {
         allin = spr <= 2.2 ? 0.65 : 0.3
@@ -524,7 +558,16 @@ export function computeDecisionRangeMatrix(params: {
         call = Math.min(0.12, 0.04 * looseCallMod)
         fold = Math.max(0, 1 - raise - call)
       }
-      ev = Math.max(0, safePot * (s + d * 0.25) - facingBetBB * (1 - s))
+
+      if (facingAllInOnly) {
+        call = Math.min(1, allin + raise + call)
+        allin = 0
+        raise = 0
+      } else if (raiseEqualsAllIn) {
+        allin = Math.min(1, allin + raise)
+        raise = 0
+      }
+      ev = Math.max(0, (potWithBet + callCost) * (s + d * 0.2) - callCost)
     }
 
     const total = allin + raise + call + fold

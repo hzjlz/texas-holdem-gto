@@ -480,6 +480,7 @@ export function computeLiveAdvice(
     let displayFreq = rawFreq
     let displayLabels = sol.actionLabels
     let displaySizing = sol.summary.recommendedSizing
+    const freeCheckOption = toCall <= 0.001 && hero.position === 'BB'
 
     if (facingAllInOnly) {
       displayFreq = {
@@ -498,6 +499,14 @@ export function computeLiveAdvice(
       }
       displayLabels = { ...sol.actionLabels, allin: 'All-in / 覆盖全下' }
       displaySizing = `有效筹码上限 ${effCap.toFixed(1)}BB（加注即覆盖全下）`
+    } else if (freeCheckOption) {
+      // BB facing no raise can check for free (cannot fold), so fold frequency collapses into Check
+      displayFreq = {
+        ...rawFreq,
+        call: Math.round(Math.min(1, rawFreq.call + rawFreq.fold) * 100) / 100,
+        fold: 0,
+      }
+      displayLabels = { ...sol.actionLabels, call: 'Check 免费过牌' }
     }
 
     return {
@@ -535,6 +544,7 @@ export function computeLiveAdvice(
       potBB: state.pot,
       effectiveStackBB: solverEffStack,
       facingBetBB: toCall,
+      potIncludesFacingBet: true,
       isIP,
       profile: coachProfile,
     })
@@ -716,7 +726,9 @@ function evaluateHeroDecision(
   const liveOppsWithChips = state.players.filter(
     (o) => !o.isHero && !o.folded && !o.allIn && o.stack > 0.001,
   )
-  const facingAllInOnly = liveOppsWithChips.length === 0
+  const toCall = Math.max(0, roundBB(state.currentBet - hero.committed))
+  const facingAllInOnly = liveOppsWithChips.length === 0 && toCall > 0.001
+  const freeCheckOption = toCall <= 0.001 && hero.position === 'BB'
   const maxOppTotal =
     liveOppsWithChips.length > 0
       ? Math.max(...liveOppsWithChips.map((o) => o.committed + o.stack))
@@ -736,7 +748,7 @@ function evaluateHeroDecision(
     let effAllin = f.allin
     let effRaise = f.raise
     let effCall = f.call
-    const effFold = f.fold
+    let effFold = f.fold
 
     if (facingAllInOnly) {
       effCall = Math.min(1, f.allin + f.raise + f.call)
@@ -747,6 +759,9 @@ function evaluateHeroDecision(
       const combinedAgg = Math.min(1, f.allin + f.raise)
       effAllin = combinedAgg
       effRaise = combinedAgg
+    } else if (freeCheckOption) {
+      effCall = Math.min(1, f.call + f.fold)
+      effFold = 0
     }
 
     const freqs = (
@@ -1002,6 +1017,61 @@ export function applyAction(
   // Record rich step snapshot for single-step history replay
   const seatsAfter = captureSeats(players, coachProfile)
   const adv = prevState.liveAdvice
+  const liveOppsBeforeActor = prevState.players.filter(
+    (o) => o.id !== actor.id && !o.folded && !o.allIn && o.stack > 0.001,
+  )
+  const actorFacingAllInOnly = liveOppsBeforeActor.length === 0 && facingBetBefore > 0.001
+  const legalBefore = getLegalActions(prevState)
+  const actorRaiseEqualsAllIn =
+    !actorFacingAllInOnly &&
+    !legalBefore.some((o) => o.kind === 'raise' || o.kind === 'bet') &&
+    legalBefore.some((o) => o.kind === 'allin')
+
+  // Capture exact solver action frequencies for Hero's actual hand so replay 13x13 grid matches grading 100%
+  let actualHandDecision: HandStepSnapshot['actualHandDecision'] = null
+  if (actor.isHero && adv) {
+    const hLabel = normalizeComboLabel(actor.cards[0], actor.cards[1])
+    if (prevState.street === 'preflop' && adv.preflopAdvice) {
+      const f = adv.preflopAdvice.freq
+      actualHandDecision = {
+        handLabel: hLabel,
+        allin: f.allin,
+        raise: f.raise,
+        call: f.call,
+        fold: f.fold,
+        ev: f.ev,
+      }
+    } else if (adv.postflopAdvice) {
+      const acts = adv.postflopAdvice.actions
+      let allin = 0
+      let raise = 0
+      let call = 0
+      let fold = 0
+      for (const a of acts) {
+        const w = a.frequency / 100
+        if (a.id === 'fold') fold += w
+        else if (a.id === 'call' || a.id === 'check') call += w
+        else if (a.id.includes('allin') || a.id.includes('125') || a.id.includes('75')) allin += w
+        else raise += w
+      }
+      const norm = allin + raise + call + fold
+      if (norm > 0) {
+        allin = Math.round((allin / norm) * 100) / 100
+        raise = Math.round((raise / norm) * 100) / 100
+        call = Math.round((call / norm) * 100) / 100
+        fold = Math.max(0, Math.round((1 - allin - raise - call) * 100) / 100)
+      }
+      actualHandDecision = {
+        handLabel: hLabel,
+        allin,
+        raise,
+        call,
+        fold,
+        ev: adv.postflopAdvice.bestAction.evBB,
+      }
+    }
+  }
+
   snapshots.push({
     stepIndex: snapshots.length,
     street: prevState.street,
@@ -1032,6 +1102,9 @@ export function applyAction(
     effectiveStackBB: actorStackCtx.effectiveStackBB,
     effectiveStackDesc: actorStackCtx.description,
     reshoveThreat: actorStackCtx.reshoveThreat,
+    facingAllInOnly: actorFacingAllInOnly,
+    raiseEqualsAllIn: actorRaiseEqualsAllIn,
+    actualHandDecision,
     potSlices,
     seatsBefore,
     seatsAfter,
@@ -1330,6 +1403,7 @@ export function chooseBotAction(state: GameState): LegalActionOption {
     potBB: state.pot,
     effectiveStackBB: effStack,
     facingBetBB: toCall,
+    potIncludesFacingBet: true,
     isIP,
     profile,
   })

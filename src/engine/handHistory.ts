@@ -86,6 +86,16 @@ export interface HandStepSnapshot {
   effectiveStackBB?: number
   effectiveStackDesc?: string
   reshoveThreat?: number
+  facingAllInOnly?: boolean
+  raiseEqualsAllIn?: boolean
+  actualHandDecision?: {
+    handLabel: string
+    allin: number
+    raise: number
+    call: number
+    fold: number
+    ev: number
+  } | null
   potSlices?: PotSlice[]
   seatsBefore: SnapshotSeat[]
   seatsAfter: SnapshotSeat[]
@@ -192,8 +202,13 @@ export function buildStepDecisionMatrix(
     ),
   )
   const effStack = step.effectiveStackBB ?? fallbackEff
+  const liveOppsBefore = step.seatsBefore.filter(
+    (s) => s.id !== step.actorSeatId && !s.folded && !s.allIn && s.stack > 0.001,
+  )
+  const facingAllInOnly = step.facingAllInOnly ?? (liveOppsBefore.length === 0 && step.facingBetBB > 0.001)
+  const raiseEqualsAllIn = step.raiseEqualsAllIn ?? false
 
-  return computeDecisionRangeMatrix({
+  const matrix = computeDecisionRangeMatrix({
     street: step.street,
     actorRange: decompressRange(actorBefore.range),
     board: step.board,
@@ -206,5 +221,28 @@ export function buildStepDecisionMatrix(
     tableFormat: record.tableFormat,
     profile: overrideProfile ?? (actorBefore.isHero ? record.coachProfile : actorBefore.profile),
     reshoveThreat: step.reshoveThreat ?? 0,
+    facingAllInOnly,
+    raiseEqualsAllIn,
   })
+
+  // When viewing the default profile (not comparing an alternative profile), sync the actor's
+  // exact hand cell with the recorded solver frequencies so the 13x13 chart and coaching grade
+  // are 100% consistent (single source of truth).
+  if (!overrideProfile && step.actualHandDecision) {
+    const d = step.actualHandDecision
+    const existing = matrix.cells[d.handLabel]
+    if (existing) {
+      matrix.cells[d.handLabel] = {
+        ...existing,
+        weight: Math.max(existing.weight, 0.25),
+        allin: d.allin,
+        raise: d.raise,
+        call: d.call,
+        fold: d.fold,
+        ev: d.ev,
+      }
+    }
+  }
+
+  return matrix
 }

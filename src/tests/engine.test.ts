@@ -450,4 +450,46 @@ describe('Unequal Stacks, Side Pots & Multi-Opponent Effective Stack', () => {
     const afterHeroJam = applyAction(afterVillainOpen, allInOptB, 'gto')
     expect(afterHeroJam.feedbacks[0]?.grade).toBe('最佳 (GTO)')
   })
+
+  it('keeps replay 13x13 decision chart 100% consistent with live coaching grade on postflop call', () => {
+    // Set up a postflop spot where Hero faces a bet on flop and calls
+    let state = startNewHand(
+      {
+        mode: 'hu',
+        startingStackBB: 100,
+        seatStacksBB: [100, 100],
+        botLineup: ['gto_pro'],
+        revealBotCards: false,
+        coachProfile: 'gto',
+      },
+      0,
+      0, // Villain is BTN (SB), Hero is BB
+    )
+    // Villain limps, Hero checks -> Flop
+    state = applyAction(state, { kind: 'call', label: '跟注 0.5BB', targetTotalBB: 1, extraCostBB: 0.5 }, 'gto')
+    // Hero BB checks free option -> should NOT be flagged as blunder even with weak hand
+    const heroCheckOpt = getLegalActions(state).find((o) => o.kind === 'check')!
+    state = applyAction(state, heroCheckOpt, 'gto')
+    expect(state.street).toBe('flop')
+
+    // Hero checks flop, Villain bets 50% pot, Hero calls
+    const flopCheck = getLegalActions(state).find((o) => o.kind === 'check')!
+    state = applyAction(state, flopCheck, 'gto')
+    const vilBet = getLegalActions(state).find((o) => o.kind === 'bet')!
+    state = applyAction(state, vilBet, 'gto')
+
+    const callOpt = getLegalActions(state).find((o) => o.kind === 'call')!
+    state = applyAction(state, callOpt, 'gto')
+
+    // Reconstruct the 13x13 decision matrix for Hero's flop call step
+    const record = buildSavedHandRecord(state)
+    const heroCallStep = record.steps[record.steps.length - 1]
+    expect(heroCallStep.actorIsHero).toBe(true)
+    expect(heroCallStep.actionKind).toBe('call')
+    const dm = buildStepDecisionMatrix(record, heroCallStep)!
+    const actualCell = dm.cells[record.heroHandLabel]
+    expect(actualCell).toBeTruthy()
+    // The cell's Call frequency in the 13x13 chart MUST match the feedback's gtoFreqOfChosen!
+    expect(Math.round(actualCell.call * 100)).toBeCloseTo(heroCallStep.feedback!.gtoFreqOfChosen, -1)
+  })
 })

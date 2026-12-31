@@ -11,6 +11,7 @@ export interface PostflopInput {
   potBB: number
   effectiveStackBB: number
   facingBetBB: number // 0 means Hero acts first (Check / Bet); >0 means facing a bet (Fold / Call / Raise)
+  potIncludesFacingBet?: boolean // True when potBB already includes villain's facingBetBB (e.g. live table pot)
   isIP: boolean
   profile: StrategyProfile
 }
@@ -55,13 +56,21 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
     potBB,
     effectiveStackBB,
     facingBetBB,
+    potIncludesFacingBet = false,
     isIP,
     profile,
   } = input
 
-  const safePot = Math.max(1, potBB)
+  // Separate pre-bet pot vs current table pot (which includes villain's bet)
+  const potWithBet = potIncludesFacingBet
+    ? Math.max(1, potBB)
+    : Math.max(1, potBB + Math.max(0, facingBetBB))
+  const preBetPot = potIncludesFacingBet
+    ? Math.max(1, potBB - Math.max(0, facingBetBB))
+    : Math.max(1, potBB)
+  const safePot = preBetPot
   const safeStack = Math.max(0.5, effectiveStackBB)
-  const spr = safeStack / safePot
+  const spr = safeStack / potWithBet
   const boardTexture = analyzeBoardTexture(board)
 
   const eqRes = calculateEquity({
@@ -71,9 +80,10 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
     iterations: 6000,
   })
   const heroEq = eqRes.heroEquity / 100 // 0..1
-  const potOddsPct = facingBetBB > 0 ? (facingBetBB / (safePot + facingBetBB * 2)) * 100 : 0
-  const mdfPct = facingBetBB > 0 ? (safePot / (safePot + facingBetBB)) * 100 : 100
-  const alphaPct = facingBetBB > 0 ? (facingBetBB / (safePot + facingBetBB)) * 100 : 0
+  const callCost = facingBetBB > 0 ? Math.min(safeStack, facingBetBB) : 0
+  const potOddsPct = callCost > 0 ? (callCost / (potWithBet + callCost)) * 100 : 0
+  const mdfPct = facingBetBB > 0 ? (preBetPot / (preBetPot + facingBetBB)) * 100 : 100
+  const alphaPct = facingBetBB > 0 ? (facingBetBB / (preBetPot + facingBetBB)) * 100 : 0
 
   // Estimate Hero's equity realization factor (IP realizes more equity, deep wet boards penalize OOP)
   const eqRealization = isIP
@@ -212,12 +222,14 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
     })
 
     const callSize = Math.min(safeStack, facingBetBB)
-    const callEv = heroEq * eqRealization * (safePot + facingBetBB + callSize) - callSize
+    // EV(Call) = Equity * FinalPot - CallSize (where FinalPot = potWithBet + callSize)
+    const callEqRealization = callSize >= safeStack * 0.95 ? 1.0 : eqRealization
+    const callEv = heroEq * callEqRealization * (potWithBet + callSize) - callSize
     candidates.push({
       id: 'call',
       label: `Call 跟注 (${callSize.toFixed(1)}BB)`,
       sizeBB: callSize,
-      potPct: Math.round((callSize / safePot) * 100),
+      potPct: Math.round((callSize / preBetPot) * 100),
       ev: callEv,
       foldEq: 0,
       mdf: mdfPct,
@@ -232,7 +244,7 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
     if (safeStack > facingBetBB * 1.35) {
       const raiseSize = Math.min(safeStack, Math.round(facingBetBB * 2.8 * 10) / 10)
       const isJam = raiseSize >= safeStack * 0.92
-      const potAfterCall = safePot + facingBetBB * 2
+      const potAfterCall = potWithBet + facingBetBB
       const raiseExtra = raiseSize - facingBetBB
       const raiseAlpha = (raiseExtra / (potAfterCall + raiseExtra)) * 100
       const raiseMdf = (potAfterCall / (potAfterCall + raiseExtra)) * 100
@@ -240,8 +252,8 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
 
       const narrowPenalty = Math.min(0.28, 0.24 * (1 - heroEq * 0.65))
       const eqWhenCalled = Math.max(0.08, Math.min(0.95, heroEq - narrowPenalty))
-      const evWhenCalled = eqWhenCalled * (safePot + facingBetBB + raiseSize) - raiseSize
-      const raiseEv = foldProb * (safePot + facingBetBB) + (1 - foldProb) * evWhenCalled
+      const evWhenCalled = eqWhenCalled * (potWithBet + raiseSize) - raiseSize
+      const raiseEv = foldProb * potWithBet + (1 - foldProb) * evWhenCalled
 
       candidates.push({
         id: isJam ? 'raise_allin' : 'raise_28x',

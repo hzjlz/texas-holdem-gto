@@ -24,12 +24,14 @@ import {
   Award,
   Bot,
   Coins,
+  Dices,
   Eye,
   EyeOff,
   Flame,
   History,
   Play,
   RotateCcw,
+  Settings2,
   ShieldAlert,
   Sliders,
   Sparkles,
@@ -42,6 +44,8 @@ interface TableSimulatorProps {
   onOpenReplay: (handId: string) => void
 }
 
+const SETTINGS_STORAGE_KEY = 'gto_lab_table_settings_v2'
+
 const DEFAULT_SETTINGS: SimSettings = {
   mode: '6max',
   startingStackBB: 100,
@@ -51,6 +55,30 @@ const DEFAULT_SETTINGS: SimSettings = {
   revealBotCards: false,
   coachProfile: 'gto',
 }
+
+function loadSavedSettings(): SimSettings {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return DEFAULT_SETTINGS
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY)
+    if (!raw) return DEFAULT_SETTINGS
+    const parsed = JSON.parse(raw) as Partial<SimSettings>
+    const validBotIds = new Set<string>(Object.keys(BOT_PERSONAS))
+    const botLineup = Array.isArray(parsed.botLineup)
+      ? parsed.botLineup.map((id) => (validBotIds.has(id) ? (id as BotPersonaId) : 'gto_pro'))
+      : DEFAULT_SETTINGS.botLineup
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      botLineup: botLineup.length >= 5 ? botLineup : DEFAULT_SETTINGS.botLineup,
+    }
+  } catch {
+    return DEFAULT_SETTINGS
+  }
+}
+
+const QUICK_STACK_CHIPS = [20, 40, 60, 100, 150, 200] as const
+
+const ALL_BOT_IDS = Object.keys(BOT_PERSONAS) as BotPersonaId[]
 
 const SEAT_POSITIONS_6MAX = [
   'bottom-3 left-1/2 -translate-x-1/2', // Seat 0: Hero (bottom center)
@@ -80,14 +108,28 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
   onSaveHand,
   onOpenReplay,
 }) => {
-  const [settings, setSettings] = useState<SimSettings>(DEFAULT_SETTINGS)
-  const [game, setGame] = useState<GameState>(() => startNewHand(DEFAULT_SETTINGS))
+  const [settings, setSettings] = useState<SimSettings>(() => loadSavedSettings())
+  const [game, setGame] = useState<GameState>(() => startNewHand(loadSavedSettings()))
   const [inspectedSeatId, setInspectedSeatId] = useState<number | null>(null)
   const [botThinking, setBotThinking] = useState<boolean>(false)
   const [showAdviceOverlay, setShowAdviceOverlay] = useState<boolean>(true)
   const [showSeatEditor, setShowSeatEditor] = useState<boolean>(false)
+  const [focusedEditSeat, setFocusedEditSeat] = useState<number | null>(null)
   const [presetId, setPresetId] = useState<string>('mixed_cash')
+  const [draftStacks, setDraftStacks] = useState<number[]>(
+    () => settings.seatStacksBB ?? [100, 220, 45, 24, 150, 75],
+  )
+  const [draftBots, setDraftBots] = useState<BotPersonaId[]>(() => settings.botLineup)
   const savedHandIdsRef = useRef<Set<string>>(new Set())
+
+  // Persist user's table settings to localStorage
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings))
+    } catch {
+      // ignore
+    }
+  }, [settings])
 
   // Automatically archive every finished hand into local history for single-step replay
   useEffect(() => {
@@ -134,6 +176,8 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
 
   const handleApplySettings = (next: SimSettings) => {
     setSettings(next)
+    if (next.seatStacksBB) setDraftStacks([...next.seatStacksBB])
+    setDraftBots([...next.botLineup])
     setInspectedSeatId(null)
     setGame(startNewHand(next, 0, -1, 0))
   }
@@ -161,22 +205,66 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
     })
   }
 
-  const handleUpdateSeatStack = (seatIdx: number, stackBB: number) => {
+  const handleOpenSeatEditor = (seatIdx?: number) => {
     const seatCount = settings.mode === 'hu' ? 2 : 6
     const curStacks = Array.from(
       { length: seatCount },
       (_, i) => settings.seatStacksBB?.[i] ?? settings.startingStackBB,
     )
-    curStacks[seatIdx] = Math.max(5, Math.min(500, stackBB))
-    setPresetId('custom')
-    handleApplySettings({ ...settings, seatStacksBB: curStacks })
+    setDraftStacks(curStacks)
+    setDraftBots([...settings.botLineup])
+    setFocusedEditSeat(seatIdx ?? null)
+    setShowSeatEditor(true)
   }
 
-  const handleUpdateSeatBot = (seatIdx: number, botId: BotPersonaId) => {
+  const handleUpdateDraftStack = (seatIdx: number, stackBB: number) => {
+    const clamped = Math.max(5, Math.min(500, Math.round(stackBB)))
+    setDraftStacks((prev) => {
+      const next = [...prev]
+      next[seatIdx] = clamped
+      return next
+    })
+  }
+
+  const handleUpdateDraftBot = (seatIdx: number, botId: BotPersonaId) => {
     if (seatIdx === 0) return
-    const nextLineup = [...settings.botLineup]
-    nextLineup[seatIdx - 1] = botId
-    handleApplySettings({ ...settings, botLineup: nextLineup })
+    setDraftBots((prev) => {
+      const next = [...prev]
+      next[seatIdx - 1] = botId
+      return next
+    })
+  }
+
+  const handleSetAllDraftStacks = (stackBB: number) => {
+    const seatCount = settings.mode === 'hu' ? 2 : 6
+    setDraftStacks(Array.from({ length: seatCount }, () => stackBB))
+  }
+
+  const handleSetAllDraftBots = (botId: BotPersonaId) => {
+    setDraftBots(Array.from({ length: 5 }, () => botId))
+  }
+
+  const handleRandomizeDraftTable = () => {
+    const seatCount = settings.mode === 'hu' ? 2 : 6
+    const pool = [18, 25, 35, 50, 75, 100, 125, 160, 200, 250]
+    setDraftStacks(
+      Array.from({ length: seatCount }, () => pool[Math.floor(Math.random() * pool.length)]),
+    )
+    setDraftBots(
+      Array.from({ length: 5 }, () => ALL_BOT_IDS[Math.floor(Math.random() * ALL_BOT_IDS.length)]),
+    )
+  }
+
+  const handleCommitDraftSeats = () => {
+    setPresetId('custom')
+    handleApplySettings({
+      ...settings,
+      startingStackBB: draftStacks[0] ?? settings.startingStackBB,
+      seatStacksBB: [...draftStacks],
+      botLineup: [...draftBots],
+    })
+    setShowSeatEditor(false)
+    setFocusedEditSeat(null)
   }
 
   const primaryVillain = useMemo(() => getPrimaryVillain(game), [game])
@@ -244,15 +332,15 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
 
           <button
             type="button"
-            onClick={() => setShowSeatEditor((v) => !v)}
+            onClick={() => (showSeatEditor ? setShowSeatEditor(false) : handleOpenSeatEditor())}
             className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
               showSeatEditor
-                ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/60'
-                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                ? 'bg-sky-500 text-slate-950 font-bold'
+                : 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/50 hover:bg-sky-500/30'
             }`}
-            title="单独调整每个座位的筹码深度与机器人风格"
+            title="自定义每个陪玩电脑的策略类型与筹码深度"
           >
-            <Sliders className="h-3.5 w-3.5" /> 自定义各座位筹码
+            <Sliders className="h-3.5 w-3.5" /> 自定义对手 & 筹码
           </button>
 
           <button
@@ -326,48 +414,110 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
         </div>
       </div>
 
-      {/* Collapsible Per-Seat Stack & Bot Persona Editor */}
+      {/* Collapsible Per-Seat Stack & Bot Persona Editor (Batch Draft + Instant Apply) */}
       {showSeatEditor && (
-        <div className="rounded-2xl border border-sky-500/30 bg-[#0e141f] p-4 shadow-lg">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="rounded-2xl border border-sky-500/40 bg-[#0e141f] p-4 shadow-xl">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
             <div>
-              <div className="text-xs font-bold text-sky-300">
-                自定义牌桌各座位筹码深度（5BB ~ 500BB）与陪练机器人策略
+              <div className="text-sm font-bold text-sky-300">
+                自定义陪玩电脑类型（7 种策略风格）& 各座位筹码深度（5BB ~ 500BB）
               </div>
               <div className="text-[11px] text-slate-400">
-                修改任意座位筹码或机器人后会立即重新发牌，并按主池/边池及多对手有效筹码动态求解。
+                可自由组合不同电脑对手与深浅筹码，调整完后点击「应用并开局」生效（配置会自动保存）。
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowSeatEditor(false)}
-              className="rounded-lg bg-slate-800 px-3 py-1 text-xs text-slate-300 hover:bg-slate-700"
-            >
-              收起面板
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleRandomizeDraftTable}
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-amber-300 hover:bg-slate-700"
+              >
+                <Dices className="h-3.5 w-3.5" /> 随机深浅桌
+              </button>
+              <button
+                type="button"
+                onClick={handleCommitDraftSeats}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-extrabold text-slate-950 shadow hover:bg-emerald-400"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" /> 应用并开局
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSeatEditor(false)
+                  setFocusedEditSeat(null)
+                }}
+                className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+              >
+                取消
+              </button>
+            </div>
           </div>
+
+          {/* Batch quick-fill bar */}
+          <div className="mb-3 flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="text-slate-400">全桌统一筹码:</span>
+            {QUICK_STACK_CHIPS.map((bb) => (
+              <button
+                key={bb}
+                type="button"
+                onClick={() => handleSetAllDraftStacks(bb)}
+                className="rounded bg-slate-800 px-2 py-0.5 font-mono font-semibold text-sky-300 hover:bg-slate-700"
+              >
+                {bb}BB
+              </button>
+            ))}
+            <span className="ml-2 text-slate-400">全桌统一对手:</span>
+            <select
+              defaultValue=""
+              onChange={(e) => {
+                if (e.target.value) handleSetAllDraftBots(e.target.value as BotPersonaId)
+                e.target.value = ''
+              }}
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-amber-200 focus:outline-none"
+            >
+              <option value="" disabled>
+                一键切换全部电脑...
+              </option>
+              {ALL_BOT_IDS.map((bid) => (
+                <option key={bid} value={bid}>
+                  {BOT_PERSONAS[bid].avatar} 全部设为 {BOT_PERSONAS[bid].name}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             {game.players.map((p, idx) => {
-              const cfgStack = settings.seatStacksBB?.[idx] ?? settings.startingStackBB
+              const cfgStack = draftStacks[idx] ?? settings.startingStackBB
+              const botId = draftBots[idx - 1] ?? 'gto_pro'
+              const persona = BOT_PERSONAS[botId]
+              const isFocused = focusedEditSeat === idx
               return (
                 <div
                   key={p.id}
-                  className="flex flex-col gap-2 rounded-xl border border-slate-800 bg-slate-900/80 p-3"
+                  className={`flex flex-col gap-2 rounded-xl border p-3 transition ${
+                    isFocused
+                      ? 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400/50'
+                      : 'border-slate-800 bg-slate-900/80'
+                  }`}
                 >
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-bold text-white">
-                      {p.isHero ? '🧑 You (Hero)' : `${p.persona?.avatar} Seat ${idx} (${p.position})`}
+                      {p.isHero ? `🧑 You (Hero · ${p.position})` : `${persona.avatar} 座位 ${idx} (${p.position})`}
                     </span>
                     <span className="font-mono font-bold text-sky-300">{cfgStack} BB</span>
                   </div>
+
+                  {/* Stack slider + exact numeric input */}
                   <div className="flex items-center gap-2">
                     <input
                       type="range"
                       min={10}
                       max={300}
                       step={5}
-                      value={cfgStack}
-                      onChange={(e) => handleUpdateSeatStack(idx, Number(e.target.value))}
+                      value={Math.min(300, cfgStack)}
+                      onChange={(e) => handleUpdateDraftStack(idx, Number(e.target.value))}
                       className="flex-1 accent-sky-400"
                     />
                     <input
@@ -375,22 +525,50 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
                       min={5}
                       max={500}
                       value={cfgStack}
-                      onChange={(e) => handleUpdateSeatStack(idx, Number(e.target.value))}
-                      className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-white"
+                      onChange={(e) => handleUpdateDraftStack(idx, Number(e.target.value) || 5)}
+                      className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-white focus:border-sky-400 focus:outline-none"
                     />
                   </div>
-                  {!p.isHero && (
-                    <select
-                      value={settings.botLineup[idx - 1] ?? 'gto_pro'}
-                      onChange={(e) => handleUpdateSeatBot(idx, e.target.value as BotPersonaId)}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-amber-200 focus:outline-none"
-                    >
-                      {(Object.keys(BOT_PERSONAS) as BotPersonaId[]).map((bid) => (
-                        <option key={bid} value={bid}>
-                          {BOT_PERSONAS[bid].avatar} {BOT_PERSONAS[bid].name} · {BOT_PERSONAS[bid].subtitle}
-                        </option>
-                      ))}
-                    </select>
+
+                  {/* Per-seat quick stack presets */}
+                  <div className="flex flex-wrap gap-1">
+                    {QUICK_STACK_CHIPS.map((bb) => (
+                      <button
+                        key={bb}
+                        type="button"
+                        onClick={() => handleUpdateDraftStack(idx, bb)}
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold transition ${
+                          cfgStack === bb
+                            ? 'bg-sky-500 text-slate-950'
+                            : 'bg-slate-800 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {bb}
+                      </button>
+                    ))}
+                  </div>
+
+                  {!p.isHero ? (
+                    <div className="space-y-1">
+                      <select
+                        value={botId}
+                        onChange={(e) => handleUpdateDraftBot(idx, e.target.value as BotPersonaId)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs font-semibold text-amber-200 focus:border-amber-400 focus:outline-none"
+                      >
+                        {ALL_BOT_IDS.map((bid) => (
+                          <option key={bid} value={bid}>
+                            {BOT_PERSONAS[bid].avatar} {BOT_PERSONAS[bid].name} · {BOT_PERSONAS[bid].subtitle}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="text-[10px] leading-snug text-slate-400">
+                        {persona.styleNote}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-emerald-400/80">
+                      你的本局起始筹码（开启「真实筹码延续」后将跨手累计）
+                    </div>
                   )}
                 </div>
               )
@@ -489,15 +667,28 @@ export const TableSimulator: React.FC<TableSimulatorProps> = ({
                       <span className="text-sm">{p.isHero ? '🧑' : p.persona?.avatar}</span>
                       <span className="truncate text-xs font-bold text-white">{p.name}</span>
                     </div>
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold ${
-                        p.position === 'BTN'
-                          ? 'bg-amber-400 text-slate-950'
-                          : 'bg-slate-800 text-slate-300'
-                      }`}
-                    >
-                      {p.position}
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleOpenSeatEditor(idx)
+                        }}
+                        className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                        title={p.isHero ? '修改你的初始筹码深度' : '修改该电脑的类型与筹码深度'}
+                      >
+                        <Settings2 className="h-3 w-3" />
+                      </button>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold ${
+                          p.position === 'BTN'
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        {p.position}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="mt-1.5 flex items-center justify-between gap-2">

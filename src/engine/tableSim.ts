@@ -35,7 +35,14 @@ import {
 
 export type Street = 'preflop' | 'flop' | 'turn' | 'river' | 'showdown'
 
-export type BotPersonaId = 'gto_pro' | 'nit_rock' | 'lag_shark' | 'calling_station' | 'maniac'
+export type BotPersonaId =
+  | 'gto_pro'
+  | 'tag_reg'
+  | 'nit_rock'
+  | 'lag_shark'
+  | 'calling_station'
+  | 'maniac'
+  | 'icm_pro'
 
 export interface BotPersona {
   id: BotPersonaId
@@ -55,7 +62,16 @@ export const BOT_PERSONAS: Record<BotPersonaId, BotPersona> = {
     profile: 'gto',
     avatar: '🤖',
     badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
-    styleNote: '严格按 GTO 频率平衡价值与诈唬，难以剥削。',
+    styleNote: '严格按 GTO Wizard 范围与 DCFR 平衡价值与诈唬，难以剥削。',
+  },
+  tag_reg: {
+    id: 'tag_reg',
+    name: '紧凶常客 TAG',
+    subtitle: '稳健紧凶型',
+    profile: 'tight',
+    avatar: '🎯',
+    badgeColor: 'bg-teal-500/20 text-teal-300 border-teal-500/40',
+    styleNote: '起手严谨、有位置强攻、翻后价值下注扎实，典型高胜率常客。',
   },
   nit_rock: {
     id: 'nit_rock',
@@ -92,6 +108,15 @@ export const BOT_PERSONAS: Record<BotPersonaId, BotPersona> = {
     avatar: '🔥',
     badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
     styleNote: '极高加注与持续下注率，经常用阻断牌与空气发起猛攻。',
+  },
+  icm_pro: {
+    id: 'icm_pro',
+    name: 'MTT 泡沫大师',
+    subtitle: 'ICM 保守施压型',
+    profile: 'icm_bubble',
+    avatar: '🏆',
+    badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
+    styleNote: '高风险溢价下严控边缘跟注全下，专注用筹码优势压榨中短码。',
   },
 }
 
@@ -1372,6 +1397,11 @@ export function chooseBotAction(state: GameState): LegalActionOption {
       pCall = Math.min(0.95, pCall + f.fold * 0.45)
     } else if (personaId === 'maniac') {
       pRaise = Math.min(0.92, pRaise + f.call * 0.45 + f.fold * 0.25)
+    } else if (personaId === 'tag_reg') {
+      // TAG: slightly more raises instead of passive calls when holding playable hands
+      const shift = pCall * 0.25
+      pCall -= shift
+      pRaise = Math.min(0.95, pRaise + shift)
     }
 
     const total = pAllin + pRaise + pCall + f.fold
@@ -1417,6 +1447,8 @@ export function chooseBotAction(state: GameState): LegalActionOption {
     if (personaId === 'calling_station' && a.id === 'fold') w *= 0.35
     if (personaId === 'maniac' && (a.id.startsWith('bet') || a.id.startsWith('raise'))) w += 25
     if (personaId === 'nit_rock' && a.id === 'fold' && toCall > 0) w += 18
+    if (personaId === 'tag_reg' && (a.id.startsWith('bet') || a.id.startsWith('raise'))) w += 10
+    if (personaId === 'icm_pro' && a.id === 'fold' && toCall > 0) w += 14
     return { act: a, w: Math.max(0, w) }
   })
 

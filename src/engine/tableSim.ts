@@ -459,6 +459,47 @@ export function computeLiveAdvice(
       reshoveThreat: stackContext.reshoveThreat,
     })
     const handLabel = normalizeComboLabel(hero.cards[0], hero.cards[1])
+    const rawFreq = sol.matrix[handLabel]
+
+    // Collapse impossible raise/shove frequencies into legal actions when opponents are all-in or short-capped
+    const liveOppsWithChips = state.players.filter(
+      (o) => !o.isHero && !o.folded && !o.allIn && o.stack > 0.001,
+    )
+    const facingAllInOnly = liveOppsWithChips.length === 0 && toCall > 0.001
+    const maxOppTotal =
+      liveOppsWithChips.length > 0
+        ? Math.max(...liveOppsWithChips.map((o) => o.committed + o.stack))
+        : state.currentBet
+    const effCap = Math.min(hero.committed + hero.stack, maxOppTotal)
+    const minNormalAggTarget =
+      toCall > 0.001
+        ? Math.max(state.minRaiseTo, state.currentBet * 2.5)
+        : hero.committed + 2.5
+    const raiseEqualsAllIn = !facingAllInOnly && minNormalAggTarget >= effCap - 0.5
+
+    let displayFreq = rawFreq
+    let displayLabels = sol.actionLabels
+    let displaySizing = sol.summary.recommendedSizing
+
+    if (facingAllInOnly) {
+      displayFreq = {
+        ...rawFreq,
+        allin: 0,
+        raise: 0,
+        call: Math.round(Math.min(1, rawFreq.allin + rawFreq.raise + rawFreq.call) * 100) / 100,
+      }
+      displayLabels = { ...sol.actionLabels, call: 'Call 跟注全下' }
+      displaySizing = '对手已全下，仅存在跟注 / 弃牌选择'
+    } else if (raiseEqualsAllIn) {
+      displayFreq = {
+        ...rawFreq,
+        allin: Math.round(Math.min(1, rawFreq.allin + rawFreq.raise) * 100) / 100,
+        raise: 0,
+      }
+      displayLabels = { ...sol.actionLabels, allin: 'All-in / 覆盖全下' }
+      displaySizing = `有效筹码上限 ${effCap.toFixed(1)}BB（加注即覆盖全下）`
+    }
+
     return {
       street: 'preflop',
       heroHandEquity,
@@ -466,10 +507,10 @@ export function computeLiveAdvice(
       preflopAdvice: {
         spot,
         handLabel,
-        freq: sol.matrix[handLabel],
+        freq: displayFreq,
         matrix: sol.matrix,
-        recommendedSizing: sol.summary.recommendedSizing,
-        actionLabels: sol.actionLabels,
+        recommendedSizing: displaySizing,
+        actionLabels: displayLabels,
       },
       primaryVillainId: villain.id,
       potOddsPct,
@@ -481,12 +522,18 @@ export function computeLiveAdvice(
 
   if (state.board.length >= 3 && state.street !== 'showdown') {
     const isIP = isHeroInPositionPostflop(state, hero.id, villain.id)
+    const liveOppsWithChips = state.players.filter(
+      (o) => !o.isHero && !o.folded && !o.allIn && o.stack > 0.001,
+    )
+    // When all opponents are all-in, Hero's remaining stack cannot raise—pass facingBet as stack cap so solver only evaluates Fold vs Call
+    const solverEffStack =
+      liveOppsWithChips.length === 0 && toCall > 0.001 ? Math.min(hero.stack, toCall) : effStack
     const postflopAdvice = solvePostflopSpot({
       heroHand: hero.cards,
       villainRange: villain.range,
       board: state.board,
       potBB: state.pot,
-      effectiveStackBB: effStack,
+      effectiveStackBB: solverEffStack,
       facingBetBB: toCall,
       isIP,
       profile: coachProfile,
@@ -528,6 +575,7 @@ export interface LegalActionOption {
   label: string
   targetTotalBB: number // Total committed on this street after action
   extraCostBB: number
+  isEffectiveAllIn?: boolean // True when this bet/raise puts all remaining live opponents all-in (or commits Hero's stack)
 }
 
 export function getLegalActions(state: GameState): LegalActionOption[] {
@@ -536,22 +584,39 @@ export function getLegalActions(state: GameState): LegalActionOption[] {
   if (!p || p.folded || p.allIn) return []
 
   const toCall = Math.max(0, roundBB(state.currentBet - p.committed))
-  const maxTotal = roundBB(p.committed + p.stack)
+  const heroMaxTotal = roundBB(p.committed + p.stack)
+
+  // Live opponents who still have chips behind (can actually face a bet or raise)
+  const liveOppsWithChips = state.players.filter(
+    (o) => o.id !== p.id && !o.folded && !o.allIn && o.stack > 0.001,
+  )
+  // Maximum total commitment on this street any opponent can actually match
+  const maxOpponentTotal =
+    liveOppsWithChips.length > 0
+      ? roundBB(Math.max(...liveOppsWithChips.map((o) => o.committed + o.stack)))
+      : state.currentBet
+  // Effective maximum bet/raise cap: putting in more than maxOpponentTotal is uncallable excess
+  const effectiveMaxTotal = roundBB(Math.min(heroMaxTotal, maxOpponentTotal))
+  const canRaiseAgainstSomeone =
+    liveOppsWithChips.length > 0 && effectiveMaxTotal > state.currentBet + 0.2
+
   const opts: LegalActionOption[] = []
 
   if (toCall > 0.001) {
     opts.push({ kind: 'fold', label: '弃牌 Fold', targetTotalBB: p.committed, extraCostBB: 0 })
     const callCost = Math.min(p.stack, toCall)
     const isCallAllIn = callCost >= p.stack - 0.01
+    // Calling all-in is still a CALL (not an aggressive shove/raise) for GTO grading & range narrowing!
     opts.push({
-      kind: isCallAllIn ? 'allin' : 'call',
+      kind: 'call',
       label: isCallAllIn ? `全下跟注 (${callCost.toFixed(1)}BB)` : `跟注 ${callCost.toFixed(1)}BB`,
       targetTotalBB: roundBB(p.committed + callCost),
       extraCostBB: roundBB(callCost),
+      isEffectiveAllIn: isCallAllIn,
     })
 
-    // Raise options if stack allows
-    if (maxTotal > state.currentBet + 0.2) {
+    // Only offer raise / all-in when at least one opponent actually has chips behind to respond
+    if (canRaiseAgainstSomeone) {
       const potAfterCall = state.pot + toCall
       const presets =
         state.street === 'preflop'
@@ -566,59 +631,72 @@ export function getLegalActions(state: GameState): LegalActionOption[] {
 
       const seen = new Set<number>()
       for (const pr of presets) {
-        if (pr.to < maxTotal - 0.5 && !seen.has(pr.to)) {
+        if (pr.to < effectiveMaxTotal - 0.5 && !seen.has(pr.to)) {
           seen.add(pr.to)
           opts.push({
             kind: 'raise',
             label: `${pr.tag} (${pr.to.toFixed(1)}BB)`,
             targetTotalBB: pr.to,
             extraCostBB: roundBB(pr.to - p.committed),
+            isEffectiveAllIn: false,
           })
         }
       }
+      const effAllInExtra = roundBB(effectiveMaxTotal - p.committed)
+      const coversOpponents = effectiveMaxTotal < heroMaxTotal - 0.05
       opts.push({
         kind: 'allin',
-        label: `All-in (${maxTotal.toFixed(1)}BB)`,
-        targetTotalBB: maxTotal,
-        extraCostBB: p.stack,
+        label: coversOpponents
+          ? `覆盖全下 (${effectiveMaxTotal.toFixed(1)}BB)`
+          : `All-in (${effectiveMaxTotal.toFixed(1)}BB)`,
+        targetTotalBB: effectiveMaxTotal,
+        extraCostBB: effAllInExtra,
+        isEffectiveAllIn: true,
       })
     }
   } else {
     // Facing 0 bet: Check / Bet sizes / All-in
     opts.push({ kind: 'check', label: '过牌 Check', targetTotalBB: p.committed, extraCostBB: 0 })
 
-    const betSizes =
-      state.street === 'preflop'
-        ? [
-            { tag: 'Open 2.5BB', size: 2.5 },
-            { tag: 'Open 3.0BB', size: 3.0 },
-          ]
-        : [
-            { tag: '下注 33%', size: roundBB(Math.max(1, state.pot * 0.33)) },
-            { tag: '下注 50%', size: roundBB(Math.max(1, state.pot * 0.5)) },
-            { tag: '下注 75%', size: roundBB(Math.max(1, state.pot * 0.75)) },
-            { tag: '超池 125%', size: roundBB(Math.max(1, state.pot * 1.25)) },
-          ]
+    if (liveOppsWithChips.length > 0 && effectiveMaxTotal > p.committed + 0.1) {
+      const betSizes =
+        state.street === 'preflop'
+          ? [
+              { tag: 'Open 2.5BB', size: 2.5 },
+              { tag: 'Open 3.0BB', size: 3.0 },
+            ]
+          : [
+              { tag: '下注 33%', size: roundBB(Math.max(1, state.pot * 0.33)) },
+              { tag: '下注 50%', size: roundBB(Math.max(1, state.pot * 0.5)) },
+              { tag: '下注 75%', size: roundBB(Math.max(1, state.pot * 0.75)) },
+              { tag: '超池 125%', size: roundBB(Math.max(1, state.pot * 1.25)) },
+            ]
 
-    const seen = new Set<number>()
-    for (const bs of betSizes) {
-      const target = roundBB(p.committed + bs.size)
-      if (target < maxTotal - 0.5 && !seen.has(target)) {
-        seen.add(target)
-        opts.push({
-          kind: 'bet',
-          label: `${bs.tag} (${bs.size.toFixed(1)}BB)`,
-          targetTotalBB: target,
-          extraCostBB: bs.size,
-        })
+      const seen = new Set<number>()
+      for (const bs of betSizes) {
+        const target = roundBB(p.committed + bs.size)
+        if (target < effectiveMaxTotal - 0.5 && !seen.has(target)) {
+          seen.add(target)
+          opts.push({
+            kind: 'bet',
+            label: `${bs.tag} (${bs.size.toFixed(1)}BB)`,
+            targetTotalBB: target,
+            extraCostBB: bs.size,
+            isEffectiveAllIn: false,
+          })
+        }
       }
-    }
-    if (p.stack > 0.1) {
+
+      const effAllInExtra = roundBB(effectiveMaxTotal - p.committed)
+      const coversOpponents = effectiveMaxTotal < heroMaxTotal - 0.05
       opts.push({
         kind: 'allin',
-        label: `All-in (${p.stack.toFixed(1)}BB)`,
-        targetTotalBB: maxTotal,
-        extraCostBB: p.stack,
+        label: coversOpponents
+          ? `覆盖全下 (${effAllInExtra.toFixed(1)}BB)`
+          : `All-in (${effAllInExtra.toFixed(1)}BB)`,
+        targetTotalBB: effectiveMaxTotal,
+        extraCostBB: effAllInExtra,
+        isEffectiveAllIn: true,
       })
     }
   }
@@ -634,22 +712,74 @@ function evaluateHeroDecision(
   if (!advice) return null
 
   const step = state.logs.length + 1
+  const hero = state.players[0]
+  const liveOppsWithChips = state.players.filter(
+    (o) => !o.isHero && !o.folded && !o.allIn && o.stack > 0.001,
+  )
+  const facingAllInOnly = liveOppsWithChips.length === 0
+  const maxOppTotal =
+    liveOppsWithChips.length > 0
+      ? Math.max(...liveOppsWithChips.map((o) => o.committed + o.stack))
+      : state.currentBet
+  const effCap = Math.min(hero.committed + hero.stack, maxOppTotal)
+  // True when no non-all-in raise/bet preset fits under effCap (i.e., raise & all-in collapse into one action)
+  const legalOpts = getLegalActions(state)
+  const hasNormalRaise = legalOpts.some((o) => o.kind === 'raise' || o.kind === 'bet')
+  const hasAllInAgg = legalOpts.some((o) => o.kind === 'allin')
+  const raiseEqualsAllIn = !facingAllInOnly && !hasNormalRaise && hasAllInAgg
 
   if (state.street === 'preflop' && advice.preflopAdvice) {
     const f = advice.preflopAdvice.freq
-    const freqs = [
-      { kind: 'allin' as const, label: advice.preflopAdvice.actionLabels.allin, pct: f.allin * 100 },
-      { kind: 'raise' as const, label: advice.preflopAdvice.actionLabels.raise, pct: f.raise * 100 },
-      { kind: 'call' as const, label: advice.preflopAdvice.actionLabels.call, pct: f.call * 100 },
-      { kind: 'fold' as const, label: advice.preflopAdvice.actionLabels.fold, pct: f.fold * 100 },
-    ].sort((a, b) => b.pct - a.pct)
+
+    // When all opponents are already all-in, aggressive raise/shove options don't exist:
+    // any non-fold GTO continue frequency (allin + raise + call) maps to calling the all-in!
+    let effAllin = f.allin
+    let effRaise = f.raise
+    let effCall = f.call
+    const effFold = f.fold
+
+    if (facingAllInOnly) {
+      effCall = Math.min(1, f.allin + f.raise + f.call)
+      effAllin = 0
+      effRaise = 0
+    } else if (raiseEqualsAllIn) {
+      // When non-all-in raise is impossible (effective stack too short), Raise & All-in are identical
+      const combinedAgg = Math.min(1, f.allin + f.raise)
+      effAllin = combinedAgg
+      effRaise = combinedAgg
+    }
+
+    const freqs = (
+      facingAllInOnly
+        ? [
+            { kind: 'call' as const, label: 'Call 跟注全下', pct: effCall * 100 },
+            { kind: 'fold' as const, label: advice.preflopAdvice.actionLabels.fold, pct: effFold * 100 },
+          ]
+        : raiseEqualsAllIn
+          ? [
+              { kind: 'allin' as const, label: 'All-in / 加注全下', pct: effAllin * 100 },
+              { kind: 'call' as const, label: advice.preflopAdvice.actionLabels.call, pct: effCall * 100 },
+              { kind: 'fold' as const, label: advice.preflopAdvice.actionLabels.fold, pct: effFold * 100 },
+            ]
+          : [
+              { kind: 'allin' as const, label: advice.preflopAdvice.actionLabels.allin, pct: effAllin * 100 },
+              { kind: 'raise' as const, label: advice.preflopAdvice.actionLabels.raise, pct: effRaise * 100 },
+              { kind: 'call' as const, label: advice.preflopAdvice.actionLabels.call, pct: effCall * 100 },
+              { kind: 'fold' as const, label: advice.preflopAdvice.actionLabels.fold, pct: effFold * 100 },
+            ]
+    ).sort((a, b) => b.pct - a.pct)
 
     const best = freqs[0]
     let chosenFreq = 0
-    if (chosen.kind === 'allin') chosenFreq = f.allin * 100
-    else if (chosen.kind === 'raise' || chosen.kind === 'bet') chosenFreq = (f.raise + f.allin * 0.25) * 100
-    else if (chosen.kind === 'call' || chosen.kind === 'check') chosenFreq = f.call * 100
-    else chosenFreq = f.fold * 100
+    if (chosen.kind === 'allin') {
+      chosenFreq = (raiseEqualsAllIn || chosen.isEffectiveAllIn ? effAllin : f.allin) * 100
+    } else if (chosen.kind === 'raise' || chosen.kind === 'bet') {
+      chosenFreq = (raiseEqualsAllIn ? effRaise : f.raise + f.allin * 0.25) * 100
+    } else if (chosen.kind === 'call' || chosen.kind === 'check') {
+      chosenFreq = effCall * 100
+    } else {
+      chosenFreq = effFold * 100
+    }
 
     const diff = Math.max(0, best.pct - chosenFreq)
     const evLossBB = roundBB((diff / 100) * Math.max(0.4, Math.abs(f.ev) * 0.55 + 0.35))
@@ -670,7 +800,11 @@ function evaluateHeroDecision(
       gtoFreqOfChosen: Math.round(chosenFreq),
       evLossBB,
       grade,
-      explanation: `翻前 ${advice.preflopAdvice.handLabel} 在 ${advice.preflopAdvice.spot} 场景下的 GTO 建议：${best.label} ${best.pct.toFixed(0)}%。`,
+      explanation: facingAllInOnly
+        ? `对手已全下无后手，当前仅存在跟注/弃牌抉择：${advice.preflopAdvice.handLabel} 建议 ${best.label} (${best.pct.toFixed(0)}%)。`
+        : raiseEqualsAllIn
+          ? `当前有效筹码已不足以做非全下加注，加注与全下等价：建议 ${best.label} (${best.pct.toFixed(0)}%)。`
+          : `翻前 ${advice.preflopAdvice.handLabel} 在 ${advice.preflopAdvice.spot} 场景下的 GTO 建议：${best.label} ${best.pct.toFixed(0)}%。`,
     }
   }
 
@@ -687,15 +821,14 @@ function evaluateHeroDecision(
     } else if (chosen.kind === 'call') {
       matched = acts.find((a) => a.id === 'call') ?? matched
     } else {
-      // Closest bet/raise size
+      // Closest bet/raise size using effective cap (so covering all-in matches the solver's effective jam size)
+      const effExtra = Math.min(chosen.extraCostBB, Math.max(0, effCap - hero.committed))
       const aggressive = acts.filter(
         (a) => a.id.startsWith('bet') || a.id.startsWith('raise'),
       )
       if (aggressive.length > 0) {
         matched = aggressive.reduce((prev, cur) =>
-          Math.abs(cur.sizeBB - chosen.extraCostBB) < Math.abs(prev.sizeBB - chosen.extraCostBB)
-            ? cur
-            : prev,
+          Math.abs(cur.sizeBB - effExtra) < Math.abs(prev.sizeBB - effExtra) ? cur : prev,
         )
       }
     }

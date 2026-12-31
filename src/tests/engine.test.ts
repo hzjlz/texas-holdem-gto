@@ -393,4 +393,61 @@ describe('Unequal Stacks, Side Pots & Multi-Opponent Effective Stack', () => {
     const finalChips = state.players.reduce((s, p) => s + p.stack, 0)
     expect(finalChips).toBeCloseTo(expectedTotal, 1)
   })
+
+  it('disables raise/allin when all opponents are all-in, and grades covering all-in without penalizing vs raise', () => {
+    // Scenario A: Villain is already all-in (0 chips behind) in HU; Hero has 100BB and AA
+    const base = startNewHand(
+      {
+        mode: 'hu',
+        startingStackBB: 100,
+        seatStacksBB: [100, 20],
+        botLineup: ['gto_pro'],
+        revealBotCards: false,
+        coachProfile: 'gto',
+      },
+      0,
+      0, // buttonIndex = 1 -> Villain is BTN (SB) acting first
+    )
+    // Make Hero hold AA
+    base.players[0].cards = [makeCard('A', 's'), makeCard('A', 'h')]
+    // Villain jams all-in (20BB)
+    const villainOpts = getLegalActions(base)
+    const villainJam = villainOpts.find((o) => o.kind === 'allin')!
+    expect(villainJam).toBeTruthy()
+    const afterJam = applyAction(base, villainJam, 'gto')
+
+    // Now it's Hero's turn facing an all-in opponent with 0 chips left
+    const heroOpts = getLegalActions(afterJam)
+    expect(heroOpts.map((o) => o.kind)).toEqual(['fold', 'call'])
+    const callOpt = heroOpts.find((o) => o.kind === 'call')!
+    const afterCall = applyAction(afterJam, callOpt, 'gto')
+    expect(afterCall.feedbacks[0]?.grade).toBe('最佳 (GTO)')
+    expect(afterCall.feedbacks[0]?.evLossBB).toBe(0)
+
+    // Scenario B: Hero (100BB) holds AA vs short Villain (10BB) who raises to 4BB (only 6BB behind -> minRaiseTo=7BB, 2.5x=10BB >= cap)
+    const baseB = startNewHand(
+      {
+        mode: 'hu',
+        startingStackBB: 100,
+        seatStacksBB: [100, 10],
+        botLineup: ['gto_pro'],
+        revealBotCards: false,
+        coachProfile: 'gto',
+      },
+      0,
+      0,
+    )
+    baseB.players[0].cards = [makeCard('A', 's'), makeCard('A', 'h')]
+    const afterVillainOpen = applyAction(
+      baseB,
+      { kind: 'raise', label: 'Open 4.0BB', targetTotalBB: 4, extraCostBB: 3.5 },
+      'gto',
+    )
+    const heroOptsB = getLegalActions(afterVillainOpen)
+    // Covering all-in must be capped at Villain's 10BB, NOT Hero's 100BB
+    const allInOptB = heroOptsB.find((o) => o.kind === 'allin')!
+    expect(allInOptB.targetTotalBB).toBeCloseTo(10, 1)
+    const afterHeroJam = applyAction(afterVillainOpen, allInOptB, 'gto')
+    expect(afterHeroJam.feedbacks[0]?.grade).toBe('最佳 (GTO)')
+  })
 })

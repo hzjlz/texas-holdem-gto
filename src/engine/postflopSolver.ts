@@ -137,6 +137,7 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
     if (handStrat && dcfr.rootActions.length > 0 && dcfr.rootPlayer === actingPlayer) {
       const actions: PostflopActionLine[] = dcfr.rootActions.map((act, idx) => {
         const freqPct = Math.round((handStrat.probs[idx] ?? 0) * 1000) / 10
+        const actEv = handStrat.actionEvsBB[idx] ?? handStrat.evBB
         const alpha = act.sizeBB > 0 ? (act.sizeBB / (preBetPot + act.sizeBB)) * 100 : 0
         const mdf = act.sizeBB > 0 ? (preBetPot / (preBetPot + act.sizeBB)) * 100 : 100
         return {
@@ -145,15 +146,15 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
           sizeBB: act.sizeBB,
           potPct: act.potPct,
           frequency: freqPct,
-          evBB: handStrat.evBB,
+          evBB: actEv,
           foldEquityPct: Math.round(alpha * 10) / 10,
           mdfPct: Math.round(mdf * 10) / 10,
           alphaPct: Math.round(alpha * 10) / 10,
           recommended: false,
-          reasoning: `真·双人零和 DCFR 河牌纳什求解（可剥削度 ${dcfr.exploitabilityPctPot.toFixed(2)}% Pot · 精确花色阻断）。`,
+          reasoning: `真·双人零和 DCFR 河牌纳什求解（该动作 EV ${actEv >= 0 ? '+' : ''}${actEv.toFixed(2)}BB · 可剥削度 ${dcfr.exploitabilityPctPot.toFixed(2)}% Pot）。`,
         }
       })
-      actions.sort((a, b) => b.frequency - a.frequency)
+      actions.sort((a, b) => b.frequency - a.frequency || b.evBB - a.evBB)
       if (actions.length > 0) actions[0].recommended = true
       const bestAction = actions[0]
       return {
@@ -169,7 +170,7 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
         cfrIterations: dcfr.iterations,
         exploitabilityPctPot: dcfr.exploitabilityPctPot,
         dcfrSolution: dcfr,
-        strategicSummary: `河牌真·双人零和 DCFR 纳什均衡求解完成（${dcfr.iterations} 轮，可剥削度 ${dcfr.exploitabilityPctPot.toFixed(2)}% 底池）：${bestAction.label} 频率 ${bestAction.frequency.toFixed(1)}%，节点 EV ${handStrat.evBB >= 0 ? '+' : ''}${handStrat.evBB.toFixed(2)}BB。`,
+        strategicSummary: `河牌真·双人零和 DCFR 纳什均衡求解完成（${dcfr.iterations} 轮，可剥削度 ${dcfr.exploitabilityPctPot.toFixed(2)}% 底池）：${bestAction.label} 频率 ${bestAction.frequency.toFixed(1)}%，该动作 EV ${bestAction.evBB >= 0 ? '+' : ''}${bestAction.evBB.toFixed(2)}BB。`,
       }
     }
   }

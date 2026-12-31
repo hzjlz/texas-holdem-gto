@@ -874,13 +874,14 @@ function evaluateHeroDecision(
       }
     }
 
-    const evLossBB = roundBB(Math.max(0, best.evBB - matched.evBB))
+    const maxEv = Math.max(...acts.map((a) => a.evBB))
+    const evLossBB = roundBB(Math.max(0, maxEv - matched.evBB))
     const grade: DecisionFeedback['grade'] =
-      evLossBB <= 0.15 || matched.frequency >= 40
+      matched.frequency >= 35 || (evLossBB <= 0.12 && matched.frequency >= 5)
         ? '最佳 (GTO)'
-        : evLossBB <= 0.5 || matched.frequency >= 15
+        : matched.frequency >= 12 || (evLossBB <= 0.45 && matched.frequency >= 2)
           ? '可行混合'
-          : evLossBB <= 1.2
+          : evLossBB <= 1.0
             ? '偏离 (Inaccuracy)'
             : '严重失误 (Blunder)'
 

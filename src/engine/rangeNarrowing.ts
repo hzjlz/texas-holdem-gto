@@ -133,42 +133,82 @@ function handBoardStrength(label: string, board: CardId[], boardMask: bigint): {
   let count = 0
 
   const boardSuitCounts = [0, 0, 0, 0]
+  const boardRankCounts = new Int8Array(13)
   let boardRankMask = 0
   let topBoardRank = 0
   for (const bc of board) {
     boardSuitCounts[cardSuit(bc)]++
     const r = cardRank(bc)
+    boardRankCounts[r]++
     boardRankMask |= 1 << r
     if (r > topBoardRank) topBoardRank = r
   }
 
+  // Detect board-owned pairs / trips so an unimproved hand on a paired board (e.g. A5 on T-9-T-K-8)
+  // is NEVER falsely scored as a made One Pair!
+  let boardPairCount = 0
+  let boardHasTrips = false
+  let boardHasQuads = false
+  for (let r = 0; r < 13; r++) {
+    if (boardRankCounts[r] === 2) boardPairCount++
+    else if (boardRankCounts[r] === 3) boardHasTrips = true
+    else if (boardRankCounts[r] === 4) boardHasQuads = true
+  }
+
   for (let idx = 0; idx < combos.length && count < 4; idx += step) {
     const [c0, c1] = combos[idx]
+    const r0 = cardRank(c0)
+    const r1 = cardRank(c1)
     const score = evaluateCards([c0, c1, ...board])
     const cat = scoreCategory(score)
 
-    // Normalize category + kicker into 0..1 made hand score
+    // Normalize category + kicker into 0..1 relative made hand score, discounting board-owned pairs/trips
     let made = 0.08
     if (cat === 0) {
-      // High card: Ace high / overcards get modest value
-      const hi = Math.max(cardRank(c0), cardRank(c1))
-      made = hi === 12 ? 0.24 : hi >= 10 ? 0.17 : 0.09
+      const hi = Math.max(r0, r1)
+      made = hi === 12 ? 0.22 : hi >= 10 ? 0.15 : 0.08
     } else if (cat === 1) {
-      // One pair: distinguish overpair/top pair vs middle/underpair
-      const pairRank = (score >> 12) & 0xf
-      if (pairRank > topBoardRank) made = 0.68
-      else if (pairRank === topBoardRank) made = 0.62
-      else made = 0.38 + (pairRank / 12) * 0.16
+      if (boardPairCount === 1) {
+        // Playing the board pair ONLY (missed everything -> effectively High Card!)
+        const hi = Math.max(r0, r1)
+        made = hi === 12 ? 0.22 : hi >= 11 ? 0.15 : 0.08
+      } else {
+        const pairRank = (score >> 12) & 0xf
+        if (pairRank > topBoardRank) made = 0.68
+        else if (pairRank === topBoardRank) made = 0.62
+        else made = 0.36 + (pairRank / 12) * 0.16
+      }
     } else if (cat === 2) {
-      made = 0.78
+      if (boardPairCount >= 2) {
+        // Playing two pairs on the board -> just high-card kicker
+        const hi = Math.max(r0, r1)
+        made = hi === 12 ? 0.24 : 0.12
+      } else if (boardPairCount === 1) {
+        // One pair in hand + board pair -> effectively a single made pair (top pair vs underpair)
+        const hiPair = (score >> 8) & 0xf
+        const loPair = (score >> 4) & 0xf
+        const handPairRank = boardRankCounts[hiPair] === 2 ? loPair : hiPair
+        if (handPairRank > topBoardRank) made = 0.66
+        else if (handPairRank === topBoardRank) made = 0.58
+        else made = 0.34 + (handPairRank / 12) * 0.16
+      } else {
+        made = 0.78
+      }
     } else if (cat === 3) {
-      made = 0.85
+      if (boardHasTrips) {
+        const hi = Math.max(r0, r1)
+        made = hi === 12 ? 0.28 : 0.14
+      } else {
+        made = 0.85
+      }
     } else if (cat === 4) {
       made = 0.9
     } else if (cat === 5) {
       made = 0.93
-    } else if (cat >= 6) {
-      made = 0.98
+    } else if (cat === 6) {
+      made = 0.96
+    } else if (cat >= 7) {
+      made = boardHasQuads ? 0.45 : 0.99
     }
 
     // Draw potential (flop & turn only)

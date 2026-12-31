@@ -64,12 +64,14 @@ export interface ComboStrategyRow {
   label: string
   weight: number
   probs: number[] // Matches rootActions order, sums to 1
+  actionEvsBB: number[] // Exact EV (BB) for each rootAction individually
   evBB: number
 }
 
 export interface Hand169StrategyCell {
   weight: number
   probs: number[] // Combo-weighted average strategy across suits
+  actionEvsBB: number[] // Combo-weighted EV for each rootAction
   evBB: number
 }
 
@@ -87,7 +89,7 @@ export interface DcfrSolution {
   aggregateFreqs: number[] // Range-weighted % (0..100) for each rootAction
   matrix169: Record<string, Hand169StrategyCell>
   comboStrategies: ComboStrategyRow[]
-  lookupCombo: (hand: Combo) => { probs: number[]; evBB: number } | null
+  lookupCombo: (hand: Combo) => { probs: number[]; actionEvsBB: number[]; evBB: number } | null
 }
 
 // ============================================================
@@ -922,7 +924,7 @@ export function solveDcfr(input: DcfrInput): DcfrSolution {
   const exploitabilityBB = Math.max(0, (br0BB - oopEvBB + (br1BB - ipEvBB)) * 0.5)
   const exploitabilityPctPot = (exploitabilityBB / Math.max(1, preBetPot + facingBet)) * 100
 
-  // Extract root average strategy per combo + aggregate into 13x13 matrix
+  // Extract root average strategy AND exact per-action EVs per combo + aggregate into 13x13 matrix
   const rootCombos = combos[rootPlayer]
   const rootN = numCombos[rootPlayer]
   const rootAvg = getAverageStrategy(root, rootN)
@@ -930,33 +932,49 @@ export function solveDcfr(input: DcfrInput): DcfrSolution {
   const rootEvArr = rootPlayer === 0 ? ev0Arr : ev1Arr
   const A = root.actions.length
 
+  // Exact per-action EV arrays against opponent's converged Nash average strategy!
+  const rootActionEvArrs: Float64Array[] = new Array(A)
+  for (let a = 0; a < A; a++) {
+    rootActionEvArrs[a] = evalAvgEv(root.children[a], rootPlayer, initReach0, initReach1, -1)
+  }
+
   const aggActionW = new Float64Array(A)
   let aggTotalW = 0
 
   const comboStrategies: ComboStrategyRow[] = []
-  const comboMap = new Map<string, { probs: number[]; evBB: number }>()
+  const comboMap = new Map<string, { probs: number[]; actionEvsBB: number[]; evBB: number }>()
   const labelAcc = new Map<
     string,
-    { totalW: number; probs: Float64Array; evWeighted: number; maxWeight: number }
+    {
+      totalW: number
+      probs: Float64Array
+      actionEvs: Float64Array
+      evWeighted: number
+      maxWeight: number
+    }
   >()
 
   for (let i = 0; i < rootN; i++) {
     const c = rootCombos[i]
     const probs: number[] = []
+    const actionEvsBB: number[] = []
+    const invValid = rootValidW[i] > 1e-9 ? 1 / rootValidW[i] : 0
     for (let a = 0; a < A; a++) {
       probs.push(Math.round(rootAvg[i * A + a] * 1000) / 1000)
+      actionEvsBB.push(roundBB(rootActionEvArrs[a][i] * invValid))
     }
-    const evBB = rootValidW[i] > 1e-9 ? roundBB(rootEvArr[i] / rootValidW[i]) : 0
+    const evBB = roundBB(rootEvArr[i] * invValid)
     comboStrategies.push({
       comboStr: c.comboStr,
       label: c.label,
       weight: c.weight,
       probs,
+      actionEvsBB,
       evBB,
     })
 
     const key = c.c0 < c.c1 ? `${c.c0}_${c.c1}` : `${c.c1}_${c.c0}`
-    comboMap.set(key, { probs, evBB })
+    comboMap.set(key, { probs, actionEvsBB, evBB })
 
     const effW = c.weight * Math.max(1e-6, rootValidW[i])
     aggTotalW += effW
@@ -964,13 +982,22 @@ export function solveDcfr(input: DcfrInput): DcfrSolution {
 
     let acc = labelAcc.get(c.label)
     if (!acc) {
-      acc = { totalW: 0, probs: new Float64Array(A), evWeighted: 0, maxWeight: c.weight }
+      acc = {
+        totalW: 0,
+        probs: new Float64Array(A),
+        actionEvs: new Float64Array(A),
+        evWeighted: 0,
+        maxWeight: c.weight,
+      }
       labelAcc.set(c.label, acc)
     }
     acc.totalW += effW
     acc.evWeighted += effW * evBB
     if (c.weight > acc.maxWeight) acc.maxWeight = c.weight
-    for (let a = 0; a < A; a++) acc.probs[a] += effW * rootAvg[i * A + a]
+    for (let a = 0; a < A; a++) {
+      acc.probs[a] += effW * rootAvg[i * A + a]
+      acc.actionEvs[a] += effW * actionEvsBB[a]
+    }
   }
 
   // Sort comboStrategies by EV descending for clear UI display
@@ -986,6 +1013,7 @@ export function solveDcfr(input: DcfrInput): DcfrSolution {
     matrix169[label] = {
       weight: acc.maxWeight,
       probs: Array.from(acc.probs, (x) => Math.round(x * inv * 100) / 100),
+      actionEvsBB: Array.from(acc.actionEvs, (x) => roundBB(x * inv)),
       evBB: roundBB(acc.evWeighted * inv),
     }
   }
@@ -1011,7 +1039,7 @@ export function solveDcfr(input: DcfrInput): DcfrSolution {
       // Fallback to 169-label average if specific hand wasn't in the range
       const lbl = normalizeComboLabel(hand[0], hand[1])
       const cell = matrix169[lbl]
-      return cell ? { probs: cell.probs, evBB: cell.evBB } : null
+      return cell ? { probs: cell.probs, actionEvsBB: cell.actionEvsBB, evBB: cell.evBB } : null
     },
   }
 }

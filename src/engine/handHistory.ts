@@ -8,6 +8,7 @@ import {
 } from './rangeNarrowing'
 import { WeightedRange, createEmptyRange } from './rangeParser'
 import { PotSlice } from './sidePots'
+import { solveDcfr } from './dcfrSolver'
 
 export type SparseRange = Record<string, number>
 
@@ -207,6 +208,132 @@ export function buildStepDecisionMatrix(
   )
   const facingAllInOnly = step.facingAllInOnly ?? (liveOppsBefore.length === 0 && step.facingBetBB > 0.001)
   const raiseEqualsAllIn = step.raiseEqualsAllIn ?? false
+  const effectiveProfile =
+    overrideProfile ?? (actorBefore.isHero ? record.coachProfile : actorBefore.profile)
+
+  // On River in GTO mode, solve the ENTIRE 13x13 matrix with our true 2-player zero-sum DCFR Nash solver!
+  if (step.street === 'river' && step.board.length === 5 && effectiveProfile === 'gto' && villainSeat) {
+    const nSeats = step.seatsBefore.length
+    const orderOf = (seatId: number) => (seatId - (record.buttonIndex + 1) + nSeats) % nSeats
+    const actorIsIP = orderOf(actorBefore.id) > orderOf(villainSeat.id)
+    const actorRange = decompressRange(actorBefore.range)
+    const villainRange = decompressRange(villainSeat.range)
+
+    const preBetPot =
+      step.facingBetBB > 0.001
+        ? Math.max(1, step.potBeforeBB - step.facingBetBB)
+        : Math.max(1, step.potBeforeBB)
+    const solverEffStack = facingAllInOnly
+      ? Math.min(actorBefore.stack, step.facingBetBB)
+      : effStack
+
+    const dcfr = solveDcfr({
+      board: step.board,
+      oopRange: actorIsIP ? villainRange : actorRange,
+      ipRange: actorIsIP ? actorRange : villainRange,
+      potBB: preBetPot,
+      effectiveStackBB: Math.max(0.5, solverEffStack),
+      facingBetBB: step.facingBetBB > 0.001 ? step.facingBetBB : 0,
+      actingPlayer: actorIsIP ? 1 : 0,
+      betSizesPotPct: [0.33, 0.75, 1.25],
+      iterations: 140,
+      maxCombosPerSide: 280,
+    })
+
+    if (dcfr.rootActions.length > 0 && dcfr.rootPlayer === (actorIsIP ? 1 : 0)) {
+      const cells: DecisionRangeMatrix['cells'] = {}
+      let reachCombos = 0
+      let sumAllin = 0
+      let sumRaise = 0
+      let sumCall = 0
+      let sumFold = 0
+
+      for (const cell of ALL_169_HANDS) {
+        const st = dcfr.matrix169[cell.label]
+        if (!st || st.weight <= 0.01) {
+          cells[cell.label] = { weight: 0, allin: 0, raise: 0, call: 0, fold: 0, ev: 0 }
+          continue
+        }
+        let allin = 0
+        let raise = 0
+        let call = 0
+        let fold = 0
+        dcfr.rootActions.forEach((act, idx) => {
+          const p = st.probs[idx] ?? 0
+          if (act.kind === 'fold') fold += p
+          else if (act.kind === 'call' || act.kind === 'check') call += p
+          else if (act.kind === 'allin' || act.potPct >= 100) allin += p
+          else raise += p
+        })
+        const total = allin + raise + call + fold
+        if (total > 0) {
+          allin = Math.round((allin / total) * 100) / 100
+          raise = Math.round((raise / total) * 100) / 100
+          call = Math.round((call / total) * 100) / 100
+          fold = Math.max(0, Math.round((1 - allin - raise - call) * 100) / 100)
+        }
+        cells[cell.label] = {
+          weight: st.weight,
+          allin,
+          raise,
+          call,
+          fold,
+          ev: st.evBB,
+        }
+        const eff = cell.combos * st.weight
+        reachCombos += eff
+        sumAllin += eff * allin
+        sumRaise += eff * raise
+        sumCall += eff * call
+        sumFold += eff * fold
+      }
+
+      if (!overrideProfile && step.actualHandDecision) {
+        const d = step.actualHandDecision
+        const ex = cells[d.handLabel]
+        if (ex) {
+          cells[d.handLabel] = {
+            ...ex,
+            weight: Math.max(ex.weight, 0.25),
+            allin: d.allin,
+            raise: d.raise,
+            call: d.call,
+            fold: d.fold,
+            ev: d.ev,
+          }
+        }
+      }
+
+      const denom = Math.max(1e-6, reachCombos)
+      const facingBet = step.facingBetBB > 0.001
+      return {
+        street: 'river',
+        facingBet,
+        cells,
+        actionLabels: facingBet
+          ? {
+              allin: 'Raise All-in',
+              raise: 'Raise 加注',
+              call: 'Call 跟注',
+              fold: 'Fold 弃牌',
+            }
+          : {
+              allin: 'Overbet / All-in',
+              raise: 'Bet 下注',
+              call: 'Check 过牌',
+              fold: 'Fold (不可用)',
+            },
+        totals: {
+          reachingCombos: reachCombos,
+          reachingPct: (reachCombos / 1326) * 100,
+          allinPct: (sumAllin / denom) * 100,
+          raisePct: (sumRaise / denom) * 100,
+          callPct: (sumCall / denom) * 100,
+          foldPct: (sumFold / denom) * 100,
+        },
+      }
+    }
+  }
 
   const matrix = computeDecisionRangeMatrix({
     street: step.street,
@@ -219,7 +346,7 @@ export function buildStepDecisionMatrix(
     villainPosition: villainSeat?.position ?? 'BB',
     spot: step.preflopSpot,
     tableFormat: record.tableFormat,
-    profile: overrideProfile ?? (actorBefore.isHero ? record.coachProfile : actorBefore.profile),
+    profile: effectiveProfile,
     reshoveThreat: step.reshoveThreat ?? 0,
     facingAllInOnly,
     raiseEqualsAllIn,

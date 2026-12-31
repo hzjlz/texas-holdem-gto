@@ -575,4 +575,37 @@ describe('GTO Wizard Preflop Calibration & True 2-Player DCFR Nash Equilibrium',
     expect(lowBluff).not.toBeNull()
     expect(nutFlush!.evBB).toBeGreaterThan(lowBluff!.evBB + 10)
   })
+
+  it('computes distinct per-action EVs in DCFR river and folds missed air on paired board instead of calling', () => {
+    // Reproduces the exact screenshot scenario: T♣ 9♠ T♦ K♠ 8♥ paired board, Hero holds A♥5♥ facing 3BB bet into 12.2BB pot
+    const board = [
+      makeCard('T', 'c'),
+      makeCard('9', 's'),
+      makeCard('T', 'd'),
+      makeCard('K', 's'),
+      makeCard('8', 'h'),
+    ]
+    const res = solvePostflopSpot({
+      heroHand: [makeCard('A', 'h'), makeCard('5', 'h')],
+      heroRange: parseRangeString('AA-22, A2s+, K9s+, Q9s+, J9s+, T8s+, 98s, 87s, 76s, ATo+, KJo+, QJo'),
+      villainRange: parseRangeString('KK, TT, 99, 88, ATs, KTs, QTs, JTs, T9s, T8s, KQs, KJs, QJs, J9s, 98s, 87s, 76s, AKo, KQo'),
+      board,
+      potBB: 15.2,
+      effectiveStackBB: 92.7,
+      facingBetBB: 3.0,
+      potIncludesFacingBet: true,
+      isIP: true,
+      profile: 'gto',
+    })
+
+    const foldAct = res.actions.find((a) => a.id === 'fold')!
+    const callAct = res.actions.find((a) => a.id === 'call')!
+    expect(foldAct).toBeTruthy()
+    expect(callAct).toBeTruthy()
+    // Fold must be strictly higher EV than Call with A5h (0% made pair on paired T-T board), NEVER equal EV!
+    expect(foldAct.evBB).toBeCloseTo(0, 1)
+    expect(callAct.evBB).toBeLessThan(-1.0)
+    expect(foldAct.evBB - callAct.evBB).toBeGreaterThan(1.0)
+    expect(res.bestAction.id).toBe('fold')
+  })
 })

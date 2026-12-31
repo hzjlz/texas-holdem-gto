@@ -1,11 +1,13 @@
-import { CardId, Combo } from './cards'
+import { CardId, Combo, normalizeComboLabel } from './cards'
 import { analyzeBoardTexture, BoardTexture } from './evaluator'
 import { calculateEquity } from './equity'
 import { WeightedRange } from './rangeParser'
 import { StrategyProfile } from './preflopGto'
+import { DcfrSolution, solveDcfr } from './dcfrSolver'
 
 export interface PostflopInput {
   heroHand: Combo
+  heroRange?: WeightedRange // When provided (or on River), runs true 2-player DCFR equilibrium!
   villainRange: WeightedRange
   board: CardId[]
   potBB: number
@@ -14,6 +16,7 @@ export interface PostflopInput {
   potIncludesFacingBet?: boolean // True when potBB already includes villain's facingBetBB (e.g. live table pot)
   isIP: boolean
   profile: StrategyProfile
+  useTrueDcfr?: boolean // Default true when profile==='gto' and heroRange is provided on river
 }
 
 export interface PostflopActionLine {
@@ -41,6 +44,8 @@ export interface PostflopSolution {
   actions: PostflopActionLine[]
   bestAction: PostflopActionLine
   cfrIterations: number
+  exploitabilityPctPot?: number
+  dcfrSolution?: DcfrSolution | null
   strategicSummary: string
 }
 
@@ -51,6 +56,7 @@ export interface PostflopSolution {
 export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
   const {
     heroHand,
+    heroRange,
     villainRange,
     board,
     potBB,
@@ -59,6 +65,7 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
     potIncludesFacingBet = false,
     isIP,
     profile,
+    useTrueDcfr = true,
   } = input
 
   // Separate pre-bet pot vs current table pot (which includes villain's bet)
@@ -85,11 +92,6 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
   const mdfPct = facingBetBB > 0 ? (preBetPot / (preBetPot + facingBetBB)) * 100 : 100
   const alphaPct = facingBetBB > 0 ? (facingBetBB / (preBetPot + facingBetBB)) * 100 : 0
 
-  // Estimate Hero's equity realization factor (IP realizes more equity, deep wet boards penalize OOP)
-  const eqRealization = isIP
-    ? 1.04 - (boardTexture.wetness > 70 ? 0.03 : 0)
-    : 0.88 - (boardTexture.wetness > 70 ? 0.05 : 0)
-
   // Determine hand bucket
   const nutPotential = eqRes.heroNutShare
   let heroHandStrengthBucket: PostflopSolution['heroHandStrengthBucket']
@@ -104,6 +106,78 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
   } else {
     heroHandStrengthBucket = '弱牌/空气 (Air)'
   }
+
+  // TRUE 2-PLAYER ZERO-SUM DCFR NASH SOLVER PATH:
+  // On River (exact Nash!) or whenever Hero's range is supplied in GTO mode, run real DCFR
+  // over both ranges with exact card-removal blockers!
+  if (useTrueDcfr && profile === 'gto' && heroRange && board.length === 5) {
+    // Ensure Hero's exact hand label is present in Hero's range so lookup always succeeds
+    const hLabel = normalizeComboLabel(heroHand[0], heroHand[1])
+    const effHeroRange: WeightedRange =
+      (heroRange[hLabel] ?? 0) > 0.01 ? heroRange : { ...heroRange, [hLabel]: 1 }
+
+    const oopRange = isIP ? villainRange : effHeroRange
+    const ipRange = isIP ? effHeroRange : villainRange
+    const actingPlayer: 0 | 1 = isIP ? 1 : 0
+
+    const dcfr = solveDcfr({
+      board,
+      oopRange,
+      ipRange,
+      potBB: preBetPot,
+      effectiveStackBB: safeStack,
+      facingBetBB: facingBetBB > 0.001 ? facingBetBB : 0,
+      actingPlayer,
+      betSizesPotPct: [0.33, 0.75, 1.25],
+      iterations: 140,
+      maxCombosPerSide: 280,
+    })
+
+    const handStrat = dcfr.lookupCombo(heroHand)
+    if (handStrat && dcfr.rootActions.length > 0 && dcfr.rootPlayer === actingPlayer) {
+      const actions: PostflopActionLine[] = dcfr.rootActions.map((act, idx) => {
+        const freqPct = Math.round((handStrat.probs[idx] ?? 0) * 1000) / 10
+        const alpha = act.sizeBB > 0 ? (act.sizeBB / (preBetPot + act.sizeBB)) * 100 : 0
+        const mdf = act.sizeBB > 0 ? (preBetPot / (preBetPot + act.sizeBB)) * 100 : 100
+        return {
+          id: act.id,
+          label: act.label,
+          sizeBB: act.sizeBB,
+          potPct: act.potPct,
+          frequency: freqPct,
+          evBB: handStrat.evBB,
+          foldEquityPct: Math.round(alpha * 10) / 10,
+          mdfPct: Math.round(mdf * 10) / 10,
+          alphaPct: Math.round(alpha * 10) / 10,
+          recommended: false,
+          reasoning: `真·双人零和 DCFR 河牌纳什求解（可剥削度 ${dcfr.exploitabilityPctPot.toFixed(2)}% Pot · 精确花色阻断）。`,
+        }
+      })
+      actions.sort((a, b) => b.frequency - a.frequency)
+      if (actions.length > 0) actions[0].recommended = true
+      const bestAction = actions[0]
+      return {
+        heroEquity: Math.round(heroEq * 1000) / 10,
+        spr: Math.round(spr * 100) / 100,
+        potOddsPct: Math.round(potOddsPct * 10) / 10,
+        mdfPct: Math.round(mdfPct * 10) / 10,
+        alphaPct: Math.round(alphaPct * 10) / 10,
+        boardTexture,
+        heroHandStrengthBucket,
+        actions,
+        bestAction,
+        cfrIterations: dcfr.iterations,
+        exploitabilityPctPot: dcfr.exploitabilityPctPot,
+        dcfrSolution: dcfr,
+        strategicSummary: `河牌真·双人零和 DCFR 纳什均衡求解完成（${dcfr.iterations} 轮，可剥削度 ${dcfr.exploitabilityPctPot.toFixed(2)}% 底池）：${bestAction.label} 频率 ${bestAction.frequency.toFixed(1)}%，节点 EV ${handStrat.evBB >= 0 ? '+' : ''}${handStrat.evBB.toFixed(2)}BB。`,
+      }
+    }
+  }
+
+  // Estimate Hero's equity realization factor (IP realizes more equity, deep wet boards penalize OOP)
+  const eqRealization = isIP
+    ? 1.04 - (boardTexture.wetness > 70 ? 0.03 : 0)
+    : 0.88 - (boardTexture.wetness > 70 ? 0.05 : 0)
 
   // Profile behavioral distortion for villain fold frequency
   let villainFoldMod = 1
@@ -147,12 +221,21 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
             : '保留免费看牌机会或放弃无胜率空气牌。',
     })
 
-    const betFractions = [
-      { id: 'bet_33', label: 'Bet 33% 轻注', frac: 0.33 },
-      { id: 'bet_50', label: 'Bet 50% 半池', frac: 0.5 },
-      { id: 'bet_75', label: 'Bet 75% 重注', frac: 0.75 },
-      { id: 'bet_125', label: 'Overbet 125% 超池', frac: 1.25 },
-    ]
+    // Street-aware sizing calibration (matches GTO Wizard: Flop uses 33%/75%; Turn/River polarize toward 75%/125%!)
+    const isFlop = board.length === 3
+    const isRiver = board.length === 5
+    const betFractions = isFlop
+      ? [
+          { id: 'bet_33', label: 'Bet 33% 轻注', frac: 0.33 },
+          { id: 'bet_50', label: 'Bet 50% 半池', frac: 0.5 },
+          { id: 'bet_75', label: 'Bet 75% 重注', frac: 0.75 },
+          { id: 'bet_125', label: 'Overbet 125% 超池', frac: 1.25 },
+        ]
+      : [
+          { id: 'bet_33', label: 'Bet 33% 轻注', frac: 0.33 },
+          { id: 'bet_75', label: 'Bet 75% 重注', frac: 0.75 },
+          { id: 'bet_125', label: 'Overbet 125% 超池', frac: 1.25 },
+        ]
 
     for (const bf of betFractions) {
       const size = Math.min(safeStack, Math.round(safePot * bf.frac * 10) / 10)
@@ -162,22 +245,37 @@ export function solvePostflopSpot(input: PostflopInput): PostflopSolution {
       const alpha = (size / (safePot + size)) * 100
       const mdf = (safePot / (safePot + size)) * 100
 
-      // GTO baseline fold frequency ~ alpha, adjusted by villain profile & board wetness
+      // GTO baseline fold frequency ~ alpha, adjusted by street & villain profile:
+      // On Turn/River, small 33% bets get called at very high frequency (low fold equity!)
+      const streetSmallPenalty = !isFlop && bf.frac <= 0.4 ? (isRiver ? 0.52 : 0.72) : 1.0
       const textureFoldAdj = boardTexture.wetness > 65 ? 0.92 : boardTexture.wetness < 30 ? 1.08 : 1.0
-      const foldProb = Math.max(0.05, Math.min(0.78, (alpha / 100) * textureFoldAdj * villainFoldMod))
+      const foldProb = Math.max(
+        0.04,
+        Math.min(0.75, (alpha / 100) * streetSmallPenalty * textureFoldAdj * villainFoldMod),
+      )
 
       // When called, villain's continuing range is stronger -> Hero equity shrinks proportional to bet size
-      const rangeNarrowPenalty = Math.min(0.32, (size / (safePot + size)) * 0.36 * (1 - heroEq * 0.55))
-      const eqWhenCalled = Math.max(0.06, Math.min(0.96, heroEq - rangeNarrowPenalty + (nutPotential > 22 && bf.frac >= 0.75 ? 0.04 : 0)))
+      // On Turn/River, medium bluff-catchers lose value when bloating pot unnecessarily
+      const rangeNarrowPenalty = Math.min(
+        0.38,
+        (size / (safePot + size)) * (isRiver ? 0.48 : 0.38) * (1 - heroEq * 0.5),
+      )
+      const eqWhenCalled = Math.max(
+        0.04,
+        Math.min(0.97, heroEq - rangeNarrowPenalty + (nutPotential > 22 && bf.frac >= 0.75 ? 0.04 : 0)),
+      )
 
-      // Dry boards favor 33% range bets; wet/polar spots favor 75%+ sizing
+      // GTO Wizard sizing preference:
+      // - Flop dry boards favor 33% range bet
+      // - Turn/River polarize: Check medium strength (40%-62%), Bet big (75%/125%) with nuts/polar bluffs
       let sizingFitBonus = 0
-      if (bf.frac <= 0.35 && boardTexture.wetness <= 38) sizingFitBonus = safePot * 0.025
-      if (bf.frac >= 0.7 && bf.frac <= 0.85 && boardTexture.wetness >= 50 && (heroEq >= 0.65 || heroEq <= 0.35)) {
+      if (isFlop && bf.frac <= 0.35 && boardTexture.wetness <= 40) sizingFitBonus = safePot * 0.025
+      if (!isFlop && bf.frac <= 0.4 && heroEq < 0.65) sizingFitBonus -= safePot * (isRiver ? 0.14 : 0.08)
+      if (bf.frac >= 0.7 && bf.frac <= 0.85 && (heroEq >= 0.68 || (!isRiver && heroEq <= 0.32))) {
         sizingFitBonus = safePot * 0.03
       }
-      if (bf.frac >= 1.2 && spr >= 1.4 && (heroEq >= 0.8 || (heroEq <= 0.32 && board.length < 5))) {
-        sizingFitBonus = safePot * 0.035
+      if (bf.frac >= 1.2 && spr >= 1.3 && (heroEq >= 0.82 || (heroEq <= 0.25 && !isFlop))) {
+        sizingFitBonus = safePot * 0.04
       }
 
       const evWhenCalled = eqWhenCalled * (safePot + size) - (1 - eqWhenCalled) * size

@@ -1,4 +1,13 @@
-import { ALL_169_HANDS, HandCell } from './cards'
+import { ALL_169_HANDS } from './cards'
+import {
+  ParsedChart,
+  RFI_100BB_CHARTS,
+  RFI_20BB_CHARTS,
+  VS_3BET_100BB_CHARTS,
+  VS_4BET_100BB_CHARTS,
+  VS_RFI_100BB_CHARTS,
+  lookupChartFreq,
+} from './preflopCharts'
 
 export type TableFormat = '6max' | '9max' | 'hu'
 
@@ -77,8 +86,8 @@ export const STRATEGY_PROFILES: Record<
 > = {
   gto: {
     name: 'GTO 均衡策略',
-    tag: 'Nash Approx',
-    description: '基于博弈论均衡的不可剥削范围，平衡价值牌与阻断/连张诈唬。',
+    tag: 'GTO Wizard Calibrated',
+    description: '校准至 GTO Wizard 100BB/20BB 现金桌与单挑均衡范围，平衡价值与阻断诈唬。',
   },
   tight: {
     name: '紧凶策略 (TAG/Nit)',
@@ -107,203 +116,147 @@ export const STRATEGY_PROFILES: Record<
   },
 }
 
-// Compute multi-dimensional hand features for realistic poker range modeling
-interface HandFeatures {
-  strength: number // 0..100 raw preflop equity / playability
-  allinPower: number // 0..100 short-stack push/call power (favors pairs, Ax, high cards)
-  impliedOdds: number // 0..100 deep-stack nutted potential (pocket pairs, suited connectors, Axs)
-  blockerValue: number // 0..100 A/K high card blocker for 3bet/4bet/5bet bluffs
-  postflopPlay: number // 0..100 suitedness + connectedness
+// Hand structural descriptors for stack-depth interpolation & profile shifts
+interface HandMeta {
+  strength: number // 0..100
+  allinPower: number // 0..100
+  impliedOdds: number // 0..100
+  blockerValue: number // 0..100
 }
 
-const HAND_FEATURES: Record<string, HandFeatures> = {}
+const HAND_META: Record<string, HandMeta> = {}
 
-;(function initHandFeatures() {
+;(function initMeta() {
   for (const cell of ALL_169_HANDS) {
-    HAND_FEATURES[cell.label] = computeHandFeatures(cell)
+    const hi = cell.highRank
+    const lo = cell.lowRank
+    const gap = hi - lo
+
+    let strength =
+      cell.kind === 'pair'
+        ? 48 + hi * 4.3
+        : (hi === 12 ? 32 : hi === 11 ? 25 : hi === 10 ? 20 : hi * 1.55) +
+          (lo === 11 ? 25 : lo === 10 ? 20 : lo * 1.45) +
+          (cell.kind === 'suited' ? 11 : 0) -
+          (gap === 1 ? -4 : gap === 2 ? -1 : Math.min(12, gap * 1.7)) +
+          (hi === 12 && cell.kind === 'suited' && lo <= 3 ? 6 : 0)
+    strength = Math.max(5, Math.min(100, strength))
+
+    const allinPower =
+      cell.kind === 'pair'
+        ? Math.min(100, 56 + hi * 3.6)
+        : Math.max(
+            5,
+            Math.min(100, hi * 4.4 + lo * 2.5 + (cell.kind === 'suited' ? 6 : 0) + (hi === 12 ? 12 : 0)),
+          )
+
+    let impliedOdds = 18
+    if (cell.kind === 'pair') impliedOdds = 76 + (hi >= 4 && hi <= 9 ? 14 : 6)
+    else if (cell.kind === 'suited') {
+      if (hi === 12) impliedOdds = 84
+      else if (gap === 1 && lo >= 2) impliedOdds = 88 - Math.abs(lo - 5) * 2
+      else if (gap === 2 && lo >= 3) impliedOdds = 74 - Math.abs(lo - 5) * 2
+      else impliedOdds = 45 + lo * 1.5
+    } else if (hi >= 10 && lo >= 8) {
+      impliedOdds = 44
+    }
+
+    let blockerValue = 12
+    if (cell.kind !== 'pair') {
+      if (hi === 12 && cell.kind === 'suited' && lo >= 1 && lo <= 4) blockerValue = 94
+      else if (hi === 12 && cell.kind === 'suited') blockerValue = 80
+      else if (hi === 12 && lo >= 8) blockerValue = 72
+      else if (hi === 11 && cell.kind === 'suited' && lo >= 3 && lo <= 7) blockerValue = 70
+      else if (cell.kind === 'suited' && gap === 1 && lo >= 3 && lo <= 7) blockerValue = 58
+    }
+
+    HAND_META[cell.label] = { strength, allinPower, impliedOdds, blockerValue }
   }
 })()
 
-function computeHandFeatures(cell: HandCell): HandFeatures {
-  const hi = cell.highRank // 0..12 (2..A)
-  const lo = cell.lowRank
-  const gap = hi - lo
-
-  // Base Chen-inspired strength normalized to 0..100
-  let strength = 0
-  if (cell.kind === 'pair') {
-    strength = 46 + hi * 4.5 // 22 = 46, AA = 100
-  } else {
-    const hiScore = hi === 12 ? 32 : hi === 11 ? 25 : hi === 10 ? 20 : hi === 9 ? 16 : hi * 1.45
-    const loScore = lo === 11 ? 26 : lo === 10 ? 21 : lo === 9 ? 17 : lo === 8 ? 14 : lo * 1.35
-    const suitedBonus = cell.kind === 'suited' ? 11.5 : 0
-    let gapPenalty = 0
-    if (gap === 1) gapPenalty = -4.5 // connector bonus
-    else if (gap === 2) gapPenalty = -1.5
-    else if (gap === 3) gapPenalty = 2.5
-    else if (gap === 4) gapPenalty = 6.0
-    else gapPenalty = Math.min(13, gap * 1.8)
-
-    // Wheel suited Aces (A5s-A2s) get extra playability
-    const wheelBonus = hi === 12 && cell.kind === 'suited' && lo <= 3 ? 6.5 : 0
-    const suitedKingBonus = hi === 11 && cell.kind === 'suited' && lo <= 6 ? 3.2 : 0
-    const broadwayBonus = hi >= 9 && lo >= 8 ? 5.5 : 0
-
-    strength = hiScore + loScore + suitedBonus - gapPenalty + wheelBonus + suitedKingBonus + broadwayBonus
-  }
-  strength = Math.max(4, Math.min(100, strength))
-
-  // Short-stack all-in power (Nash push/fold favors high card raw equity & pocket pairs)
-  let allinPower = strength
-  if (cell.kind === 'pair') {
-    allinPower = 54 + hi * 3.8
-  } else {
-    allinPower =
-      hi * 4.4 +
-      lo * 2.5 +
-      (cell.kind === 'suited' ? 6.5 : 0) +
-      (hi === 12 ? 12 : 0) +
-      (hi === 11 && lo >= 7 ? 5 : 0)
-  }
-  allinPower = Math.max(5, Math.min(100, allinPower))
-
-  // Deep stack implied odds (pairs for sets, suited connectors, suited aces for nut flushes)
-  let impliedOdds = 15
-  if (cell.kind === 'pair') {
-    impliedOdds = 72 + (hi >= 4 && hi <= 9 ? 16 : 8)
-  } else if (cell.kind === 'suited') {
-    if (hi === 12) impliedOdds = 84
-    else if (gap === 1 && lo >= 2) impliedOdds = 86 - Math.abs(lo - 5) * 2
-    else if (gap === 2 && lo >= 3) impliedOdds = 72 - Math.abs(lo - 5) * 2
-    else if (hi === 11) impliedOdds = 64
-    else impliedOdds = 38 + lo * 1.6
-  } else {
-    impliedOdds = hi >= 10 && lo >= 8 ? 42 : 12 + (gap === 1 ? 14 : 0)
-  }
-  impliedOdds = Math.max(5, Math.min(100, impliedOdds))
-
-  // Blocker value for 3-bet / 4-bet light (A5s, A4s, K5s, AJo, KQo, etc.)
-  let blockerValue = 10
-  if (cell.kind !== 'pair') {
-    if (hi === 12 && cell.kind === 'suited' && lo >= 1 && lo <= 4) blockerValue = 92
-    else if (hi === 12 && cell.kind === 'suited') blockerValue = 78
-    else if (hi === 12 && lo >= 8) blockerValue = 74
-    else if (hi === 11 && cell.kind === 'suited' && lo >= 3 && lo <= 7) blockerValue = 72
-    else if (hi === 11 && lo >= 8) blockerValue = 62
-    else if (hi === 10 && cell.kind === 'suited' && lo >= 6) blockerValue = 54
-    else if (cell.kind === 'suited' && gap === 1 && lo >= 3 && lo <= 7) blockerValue = 58
-  } else if (hi >= 8) {
-    blockerValue = 65
-  }
-
-  const postflopPlay =
-    cell.kind === 'suited'
-      ? Math.min(100, 58 + (gap <= 2 ? 28 : gap === 3 ? 14 : 0) + hi * 1.5)
-      : cell.kind === 'pair'
-        ? 55 + hi * 3
-        : Math.max(10, 22 + hi * 2 + (gap === 1 ? 16 : 0))
-
-  return { strength, allinPower, impliedOdds, blockerValue, postflopPlay }
-}
-
-// Position looseness index: higher means looser opening/defending spot
-const POSITION_LOOSENESS: Record<Position, number> = {
+const POSITION_ORDER: Record<Position, number> = {
   UTG: 0,
   'UTG+1': 1,
   LJ: 2,
   HJ: 3,
-  CO: 4.6,
-  BTN: 7.4,
-  SB: 6.2,
-  BB: 8.0,
+  CO: 4,
+  BTN: 5,
+  SB: 6,
+  BB: 7,
 }
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v))
 }
 
-function smoothStep(score: number, threshold: number, width = 7): number {
-  if (score >= threshold + width) return 1
-  if (score <= threshold - width) return 0
-  const x = (score - (threshold - width)) / (2 * width)
-  return x * x * (3 - 2 * x)
-}
-
 function roundFreq(v: number): number {
   return Math.round(v * 100) / 100
 }
 
-export function generatePreflopSolution(config: PreflopConfig): PreflopSolution {
-  const {
-    tableFormat,
-    position,
-    villainPosition,
-    spot,
-    stackBB,
-    profile,
-    ante,
-    reshoveThreat = 0,
-  } = config
+function select100bbChart(config: PreflopConfig): ParsedChart {
+  const { tableFormat, position, villainPosition, spot } = config
 
-  const matrix: Record<string, ActionFrequencies> = {}
-  const posIdx = POSITION_LOOSENESS[position]
-  const vilIdx = POSITION_LOOSENESS[villainPosition]
-
-  // Table format tightness adjustment
-  const formatDelta = tableFormat === '9max' ? -4.5 : tableFormat === 'hu' ? 11.0 : 0
-  const anteDelta = ante ? 3.2 : 0
-
-  // Continuous stack depth weights (supports arbitrary 5BB..300BB unequal stacks)
-  const clampedStack = Math.max(5, Math.min(300, stackBB))
-  const shortFactor = clamp01((52 - clampedStack) / 34)
-  const deepFactor = clamp01((clampedStack - 85) / 115)
-  const threat = clamp01(reshoveThreat)
-
-  // Profile modifiers
-  let thresholdShift = 0
-  let bluffMult = 1
-  let aggressionMult = 1
-  let callMult = 1
-  let linearize = 0
-
-  switch (profile) {
-    case 'tight':
-      thresholdShift = 6.5
-      bluffMult = 0.45
-      aggressionMult = 0.85
-      callMult = 0.72
-      break
-    case 'lag':
-      thresholdShift = -6.2
-      bluffMult = 1.45
-      aggressionMult = 1.25
-      callMult = 1.08
-      break
-    case 'exploit_station':
-      thresholdShift = -2.2
-      bluffMult = 0.22
-      aggressionMult = 1.15
-      callMult = 0.92
-      linearize = 0.85
-      break
-    case 'exploit_nit':
-      thresholdShift = -7.8
-      bluffMult = 1.75
-      aggressionMult = 1.32
-      callMult = 0.75
-      break
-    case 'icm_bubble':
-      thresholdShift = 5.4
-      bluffMult = 0.68
-      aggressionMult = 0.9
-      callMult = 0.52
-      break
-    default:
-      break
+  if (spot === 'RFI' || spot === 'SB_VS_BB') {
+    if (tableFormat === 'hu' && (position === 'BTN' || position === 'SB' || spot === 'SB_VS_BB')) {
+      return RFI_100BB_CHARTS.HU_BTN
+    }
+    if (spot === 'SB_VS_BB' || position === 'SB') {
+      return RFI_100BB_CHARTS.SB
+    }
+    if (tableFormat === '9max' && position === 'UTG') {
+      return RFI_100BB_CHARTS['UTG+1']
+    }
+    return RFI_100BB_CHARTS[position] ?? RFI_100BB_CHARTS.CO
   }
 
-  // Action labels per spot
-  const actionLabels = getActionLabels(spot, stackBB)
+  if (spot === 'VS_RFI') {
+    if (tableFormat === 'hu') return VS_RFI_100BB_CHARTS.HU_BB_VS_BTN
+    const vilLate = villainPosition === 'CO' || villainPosition === 'BTN' || villainPosition === 'SB'
+    if (position === 'BB') {
+      return vilLate ? VS_RFI_100BB_CHARTS.BB_VS_BTN : VS_RFI_100BB_CHARTS.BB_VS_EP
+    }
+    if (position === 'SB') {
+      return vilLate ? VS_RFI_100BB_CHARTS.SB_VS_LP : VS_RFI_100BB_CHARTS.SB_VS_EP
+    }
+    return vilLate ? VS_RFI_100BB_CHARTS.IP_VS_LP : VS_RFI_100BB_CHARTS.IP_VS_EP
+  }
+
+  if (spot === 'VS_3BET') {
+    const isIP =
+      (tableFormat === 'hu' && position === 'BTN') ||
+      (position !== 'SB' &&
+        position !== 'BB' &&
+        (villainPosition === 'SB' ||
+          villainPosition === 'BB' ||
+          POSITION_ORDER[position] > POSITION_ORDER[villainPosition]))
+    return isIP ? VS_3BET_100BB_CHARTS.IP : VS_3BET_100BB_CHARTS.OOP
+  }
+
+  return VS_4BET_100BB_CHARTS.STANDARD
+}
+
+function select20bbRfiChart(config: PreflopConfig): ParsedChart {
+  if (config.tableFormat === 'hu') return RFI_20BB_CHARTS.HU_BTN
+  if (config.spot === 'SB_VS_BB' || config.position === 'SB') return RFI_20BB_CHARTS.SB
+  if (config.position === 'BTN') return RFI_20BB_CHARTS.BTN
+  if (config.position === 'CO' || config.position === 'HJ') return RFI_20BB_CHARTS.CO
+  return RFI_20BB_CHARTS.UTG
+}
+
+export function generatePreflopSolution(config: PreflopConfig): PreflopSolution {
+  const { spot, stackBB, profile, ante, reshoveThreat = 0 } = config
+  const clampedStack = Math.max(5, Math.min(300, stackBB))
+
+  // Continuous stack interpolation: 0 = 100BB baseline, 1 = 20BB short-stack, deepFactor > 0 for 120..250BB
+  const shortBlend = clamp01((60 - clampedStack) / 40)
+  const deepBlend = clamp01((clampedStack - 110) / 110)
+  const threat = clamp01(reshoveThreat)
+
+  const chart100 = select100bbChart(config)
+  const chart20 = spot === 'RFI' || spot === 'SB_VS_BB' ? select20bbRfiChart(config) : null
+
+  const actionLabels = getActionLabels(spot, clampedStack)
+  const matrix: Record<string, ActionFrequencies> = {}
 
   let sumAllin = 0
   let sumRaise = 0
@@ -311,221 +264,150 @@ export function generatePreflopSolution(config: PreflopConfig): PreflopSolution 
   let sumFold = 0
 
   for (const cell of ALL_169_HANDS) {
-    const f = HAND_FEATURES[cell.label]
-    // Composite play score conditioned on continuous stack depth & behind short-stack re-shove threat
-    // When short stacks sit behind Hero, suited connectors lose implied odds while high cards/pairs gain call-off value
-    const reshoveAdj =
-      threat > 0
-        ? threat * ((f.allinPower - f.impliedOdds) * 0.14 - (f.allinPower < 58 ? 4.2 : 0))
-        : 0
+    const meta = HAND_META[cell.label]
+    const f100 = lookupChartFreq(chart100, cell.label)
 
-    const composite =
-      f.strength * (1 - shortFactor * 0.45 - deepFactor * 0.2) +
-      f.allinPower * (shortFactor * 0.45) +
-      f.impliedOdds * (deepFactor * 0.26) +
-      reshoveAdj
+    let allin = f100.allin
+    let raise = f100.raise
+    let call = f100.call
 
-    let allin = 0
-    let raise = 0
-    let call = 0
-    let fold = 0
-    let ev = 0
-
-    if (spot === 'RFI' || spot === 'SB_VS_BB') {
-      const baseThresh =
-        spot === 'SB_VS_BB'
-          ? 42.5
-          : 66.5 - posIdx * 3.85 - formatDelta - anteDelta
-
-      const effThresh = baseThresh + thresholdShift
-
-      if (stackBB <= 20) {
-        // Short stack: Push / Min-raise / Limp (SB) mix
-        const openProb = smoothStep(composite, effThresh - 2, 5.5)
-        const jamAffinity =
-          f.allinPower >= 60 && f.allinPower <= 84
-            ? 0.72
-            : f.allinPower > 84
-              ? 0.35
-              : f.allinPower >= 48 && (position === 'SB' || position === 'BTN')
-                ? 0.68
-                : 0.2
-        if (spot === 'SB_VS_BB' || position === 'SB') {
-          allin = openProb * clamp01(jamAffinity * aggressionMult)
-          const rem = Math.max(0, openProb - allin)
-          raise = rem * 0.42
-          call = rem * 0.58 * callMult
-        } else {
-          allin = openProb * clamp01(jamAffinity * (position === 'BTN' ? 0.95 : 0.75))
-          raise = Math.max(0, openProb - allin)
+    // 1. Short-stack interpolation (blends cleanly into 20BB Push/Fold / 3-Bet Jam equilibrium)
+    if (shortBlend > 0.01) {
+      if (chart20) {
+        const f20 = lookupChartFreq(chart20, cell.label)
+        allin = f100.allin * (1 - shortBlend) + f20.allin * shortBlend
+        raise = f100.raise * (1 - shortBlend) + f20.raise * shortBlend
+        call = f100.call * (1 - shortBlend) + f20.call * shortBlend
+      } else if (spot === 'VS_RFI' || spot === 'VS_3BET') {
+        // Short-stack facing open/3bet: convert non-allin 3bet/4bet into jams and drop low-implied-odds suited connectors
+        const jamConvert =
+          meta.allinPower >= 68
+            ? shortBlend * 0.85
+            : meta.blockerValue >= 70 && meta.allinPower >= 58
+              ? shortBlend * 0.6
+              : shortBlend * 0.25
+        allin = clamp01(allin + raise * jamConvert)
+        raise = Math.max(0, raise * (1 - jamConvert))
+        if (meta.impliedOdds >= 70 && meta.allinPower < 55) {
+          // Small suited connectors & small pairs lose implied odds at 20BB
+          call *= 1 - shortBlend * 0.55
         }
-      } else {
-        const openProb = smoothStep(composite, effThresh, 5.5)
-        if (spot === 'SB_VS_BB' || position === 'SB') {
-          // SB GTO uses Raise + Limp mix at medium/deep stacks
-          const strongPart = smoothStep(composite, effThresh + 12, 6)
-          const limpPool = Math.max(0, openProb - strongPart) * (profile === 'tight' ? 0.25 : 0.52)
-          raise = clamp01((strongPart + (openProb - strongPart) * 0.48) * aggressionMult)
-          call = clamp01(limpPool * callMult)
-        } else {
-          raise = openProb
-        }
+      } else if (spot === 'VS_4BET') {
+        allin = clamp01(allin + call * shortBlend * 0.7)
+        call *= 1 - shortBlend * 0.7
       }
-
-      const active = allin + raise + call
-      if (active > 1) {
-        allin /= active
-        raise /= active
-        call /= active
-      }
-      fold = Math.max(0, 1 - (allin + raise + call))
-      ev = ((composite - effThresh) / 14) * (1 + posIdx * 0.08)
-    } else if (spot === 'VS_RFI') {
-      // Defending against villain open (3-bet / Call / Fold / Jam at 20BB)
-      const vilTightness = Math.max(0, 7 - vilIdx) * 1.45 // Tighter opener -> tighter defend
-      const isBB = position === 'BB'
-      const isIP = posIdx > vilIdx && position !== 'SB' && position !== 'BB'
-
-      const baseDefendThresh =
-        (isBB ? 43.5 : isIP ? 56.5 : 62.5) +
-        vilTightness -
-        formatDelta * 0.5 -
-        anteDelta * 0.7 +
-        thresholdShift
-
-      const value3bThresh = 74.5 + vilTightness * 0.75 + thresholdShift * 0.55 - linearize * 7.5
-      const defendProb = smoothStep(composite, baseDefendThresh, 5.8)
-
-      // Polarized 3-bet bluffs (A5s-A2s, Kxs, suited connectors) unless linearized vs station
-      const bluffCandidate =
-        f.blockerValue >= 56 &&
-        composite >= baseDefendThresh - 4 &&
-        composite <= value3bThresh - 4 &&
-        (cell.kind === 'suited' || (cell.highRank === 12 && cell.lowRank >= 9))
-
-      const rawValue3b = smoothStep(composite, value3bThresh, 4.8)
-      const rawBluff3b = bluffCandidate
-        ? clamp01(((f.blockerValue - 50) / 55) * 0.62 * bluffMult * (1 - linearize * 0.7))
-        : 0
-
-      let threeBetTotal = clamp01((rawValue3b + rawBluff3b * (1 - rawValue3b)) * aggressionMult)
-
-      if (stackBB <= 20) {
-        // 20BB: 3-bet is mostly all-in jam for pairs/Ax/broadways, small 3bet trap for AA/KK
-        const isMonsterTrap = f.strength >= 93 && isIP
-        allin = isMonsterTrap ? threeBetTotal * 0.35 : threeBetTotal * 0.85
-        raise = Math.max(0, threeBetTotal - allin)
-      } else {
-        raise = threeBetTotal
-      }
-
-      // Calling range: BB calls widest; SB plays mostly 3-bet or fold at 100bb+
-      const sbColdCallPenalty = position === 'SB' && stackBB >= 60 ? 0.38 : 1
-      const deepCallBoost = deepFactor * (f.impliedOdds >= 70 ? 0.25 : 0)
-      const rawCall = Math.max(0, defendProb - (allin + raise))
-      call = clamp01((rawCall * sbColdCallPenalty + deepCallBoost * (1 - raise)) * callMult)
-
-      const active = allin + raise + call
-      if (active > 1) {
-        const scale = 1 / active
-        allin *= scale
-        raise *= scale
-        call *= scale
-      }
-      fold = Math.max(0, 1 - (allin + raise + call))
-      ev = ((composite - baseDefendThresh) / 12) * (isIP ? 1.15 : 0.9)
-    } else if (spot === 'VS_3BET') {
-      // Facing a 3-bet after opening
-      const vilTightness = Math.max(0, 6.5 - vilIdx) * 1.1
-      const isIP = posIdx > vilIdx || position === 'BTN'
-      const defendThresh =
-        (isIP ? 62.5 : 68.0) +
-        vilTightness -
-        deepFactor * 3.5 +
-        shortFactor * 3.0 +
-        thresholdShift * 0.85
-
-      const fourBetValueThresh = 83.5 + vilTightness * 0.5 - linearize * 5.0
-      const defendProb = smoothStep(composite, defendThresh, 5.2)
-
-      const value4b = smoothStep(composite, fourBetValueThresh, 4.2)
-      const bluff4bCandidate =
-        f.blockerValue >= 70 &&
-        composite >= defendThresh - 5 &&
-        composite < fourBetValueThresh - 5
-      const bluff4b = bluff4bCandidate
-        ? clamp01(((f.blockerValue - 64) / 40) * 0.48 * bluffMult * (1 - linearize * 0.8))
-        : 0
-
-      const fourBetTotal = clamp01((value4b + bluff4b * (1 - value4b)) * aggressionMult)
-
-      if (stackBB <= 40) {
-        allin = fourBetTotal * (stackBB <= 20 ? 0.95 : 0.78)
-        raise = Math.max(0, fourBetTotal - allin)
-      } else {
-        // At 100bb+, 4-bet non-allin; at 60bb partial jam with AK/QQ
-        allin = stackBB <= 60 && f.allinPower >= 84 && f.allinPower <= 93 ? fourBetTotal * 0.5 : 0
-        raise = Math.max(0, fourBetTotal - allin)
-      }
-
-      const rawCall = Math.max(0, defendProb - (allin + raise))
-      // Pocket pairs & suited connectors call 3-bets more at deep stacks
-      const deepBonus = deepFactor * (f.impliedOdds >= 75 ? 0.22 : 0)
-      call = clamp01((rawCall + deepBonus * (1 - fourBetTotal)) * callMult * (stackBB <= 20 ? 0.45 : 1))
-
-      const active = allin + raise + call
-      if (active > 1) {
-        const scale = 1 / active
-        allin *= scale
-        raise *= scale
-        call *= scale
-      }
-      fold = Math.max(0, 1 - (allin + raise + call))
-      ev = ((composite - defendThresh) / 10) * (isIP ? 1.1 : 0.85)
-    } else {
-      // VS_4BET: Facing a 4-bet -> 5-Bet Jam / Call / Fold
-      const defendThresh = 78.5 - deepFactor * 4.5 + thresholdShift * 0.75
-      const jamValueThresh = 89.5 - shortFactor * 4.0
-
-      const valueJam = smoothStep(composite, jamValueThresh, 3.6)
-      const bluffJamCandidate =
-        (cell.label === 'A5s' || cell.label === 'A4s' || cell.label === 'AKo' || cell.label === 'AQs') &&
-        stackBB >= 60
-      const bluffJam = bluffJamCandidate
-        ? clamp01(0.32 * bluffMult * (1 - linearize * 0.85))
-        : 0
-
-      allin = clamp01((valueJam + bluffJam * (1 - valueJam)) * aggressionMult)
-      // At 150-200bb, QQ/JJ/AQs/AKs/TT often flat 4-bet IP instead of jamming
-      const defendProb = smoothStep(composite, defendThresh, 4.5)
-      if (stackBB >= 150 && f.strength >= 84 && f.strength < 94) {
-        allin *= 0.45
-      }
-      call = clamp01(Math.max(0, defendProb - allin) * callMult * (stackBB <= 40 ? 0.35 : 1))
-
-      const active = allin + call
-      if (active > 1) {
-        allin /= active
-        call /= active
-      }
-      fold = Math.max(0, 1 - (allin + call))
-      ev = (composite - defendThresh) / 8
     }
 
-    // Snap tiny noise < 0.03 to 0 for cleaner readable GTO grids
+    // 2. Deep-stack adjustment (150-250BB): more flatting with implied-odds hands, less 5-bet jamming with QQ/AKo
+    if (deepBlend > 0.01) {
+      if (meta.impliedOdds >= 72 && (spot === 'VS_RFI' || spot === 'VS_3BET')) {
+        const addCall = deepBlend * 0.28 * (1 - allin - raise - call)
+        call = clamp01(call + addCall)
+      }
+      if (spot === 'VS_4BET' && meta.strength >= 84 && meta.strength < 94) {
+        const shift = allin * deepBlend * 0.5
+        allin -= shift
+        call = clamp01(call + shift)
+      }
+    }
+
+    // 3. Ante widens opening / defending slightly (~3-4% more hands)
+    if (ante && allin + raise + call < 0.95 && meta.strength >= 42) {
+      const anteBoost = 0.08
+      if (spot === 'RFI' || spot === 'SB_VS_BB') raise = clamp01(raise + anteBoost)
+      else call = clamp01(call + anteBoost)
+    }
+
+    // 4. Multi-stack behind short-stack re-shove threat (tightens low-calloff hands, keeps high-card calloffs)
+    if (threat > 0.1 && (spot === 'RFI' || spot === 'SB_VS_BB')) {
+      if (meta.allinPower < 54 && meta.impliedOdds >= 65) {
+        raise *= 1 - threat * 0.45
+      }
+    }
+
+    // 5. Strategy profile deviations from GTO baseline
+    const activeBefore = allin + raise + call
+    if (profile === 'tight') {
+      if (meta.strength < 68) {
+        raise *= 0.62
+        call *= 0.68
+        allin *= 0.75
+      } else {
+        raise *= 0.9
+      }
+    } else if (profile === 'lag') {
+      if (activeBefore < 0.95 && meta.strength >= 36) {
+        const boost = meta.blockerValue >= 56 || meta.impliedOdds >= 68 ? 0.26 : 0.14
+        raise = clamp01(raise + boost * (1 - activeBefore))
+      }
+      if (call > 0.2 && meta.blockerValue >= 60) {
+        const shift = call * 0.3
+        call -= shift
+        raise = clamp01(raise + shift)
+      }
+    } else if (profile === 'exploit_station') {
+      // Vs calling station: remove polarized low-equity bluffs, widen linear high-card value raises
+      if (meta.strength < 58 && spot !== 'RFI' && spot !== 'SB_VS_BB') {
+        raise *= 0.2
+        allin *= 0.15
+      } else if (meta.strength >= 64) {
+        const shift = call * 0.45
+        call -= shift
+        raise = clamp01(raise + shift)
+      }
+    } else if (profile === 'exploit_nit') {
+      // Vs nit: steal super wide in RFI/3bet bluffs, overfold facing 3bet/4bet aggression
+      if (spot === 'RFI' || spot === 'SB_VS_BB') {
+        if (meta.strength >= 30) raise = clamp01(raise + 0.3 * (1 - activeBefore))
+      } else if (spot === 'VS_RFI') {
+        if (meta.blockerValue >= 55) raise = clamp01(raise + 0.25)
+        call *= 0.7
+      } else {
+        // Facing Nit's 3-Bet / 4-Bet: tighten massively!
+        if (meta.strength < 80) {
+          raise *= 0.35
+          call *= 0.45
+          allin *= 0.35
+        }
+      }
+    } else if (profile === 'icm_bubble') {
+      // High risk premium: fold marginal calls, retain high-blocker pressure
+      call *= 0.52
+      if (meta.strength < 66) {
+        raise *= 0.72
+        allin *= 0.65
+      }
+    }
+
+    // Normalize
+    const sumActive = allin + raise + call
+    if (sumActive > 1) {
+      const inv = 1 / sumActive
+      allin *= inv
+      raise *= inv
+      call *= inv
+    }
+
     if (allin < 0.03) allin = 0
     if (raise < 0.03) raise = 0
     if (call < 0.03) call = 0
-    const nonFold = allin + raise + call
-    if (nonFold > 0.97) {
-      const s = 1 / nonFold
-      allin *= s
-      raise *= s
-      call *= s
+    const cleanActive = allin + raise + call
+    let fold = 0
+    if (cleanActive > 0.97) {
+      const inv = 1 / cleanActive
+      allin *= inv
+      raise *= inv
+      call *= inv
       fold = 0
     } else {
-      fold = Math.max(0, 1 - nonFold)
+      fold = Math.max(0, 1 - cleanActive)
     }
+
+    // Calibrated preflop EV estimate in BB
+    const ev =
+      cleanActive <= 0.01
+        ? 0
+        : ((meta.strength - 50) / 11) * cleanActive * (spot === 'VS_4BET' ? 2.8 : spot === 'VS_3BET' ? 1.8 : 1.0)
 
     matrix[cell.label] = {
       allin: roundFreq(allin),
@@ -564,15 +446,15 @@ function getActionLabels(spot: SpotType, stackBB: number) {
     case 'RFI':
       return {
         allin: 'All-in 推全下',
-        raise: stackBB <= 20 ? 'Min-Raise (2BB)' : 'Open 加注',
+        raise: stackBB <= 25 ? 'Min-Raise (2BB)' : 'Open 加注',
         call: 'Limp 溜入',
         fold: 'Fold 弃牌',
       }
     case 'SB_VS_BB':
       return {
         allin: 'All-in 推全下',
-        raise: 'Open (3BB)',
-        call: 'SB Limp 溜入',
+        raise: stackBB <= 25 ? 'Min-Raise (2BB)' : 'Open (2.5~3BB)',
+        call: 'Limp 溜入',
         fold: 'Fold 弃牌',
       }
     case 'VS_RFI':
@@ -600,18 +482,16 @@ function getActionLabels(spot: SpotType, stackBB: number) {
 }
 
 function getRecommendedSizing(config: PreflopConfig): string {
-  const { spot, position, stackBB, profile } = config
-  if (spot === 'RFI') {
-    if (stackBB <= 20) return '2.0BB Open / 20BB Push'
-    if (position === 'SB') return '3.0BB Open / 1.0BB Limp'
+  const { spot, position, stackBB, profile, tableFormat } = config
+  if (spot === 'RFI' || spot === 'SB_VS_BB') {
+    if (tableFormat === 'hu') return stackBB <= 25 ? '2.0BB Open / Limp / Push 混合' : '2.0BB~2.5BB Open (67%) + Limp (15%)'
+    if (stackBB <= 25) return '2.0BB Min-Raise / Push 混合'
+    if (position === 'SB') return '3.0BB Open + 少量 Limp'
     if (profile === 'exploit_station') return '3.0BB ~ 3.5BB（放大价值尺度）'
     return position === 'BTN' ? '2.2BB ~ 2.5BB' : '2.3BB ~ 2.5BB'
   }
-  if (spot === 'SB_VS_BB') {
-    return stackBB <= 20 ? '2.0BB / Limp / All-in 混合' : '3.0BB Open + 高频 Limp 混合'
-  }
   if (spot === 'VS_RFI') {
-    if (stackBB <= 20) return 'All-in Jam 或 2.6x 非全下诱捕'
+    if (stackBB <= 25) return '3-Bet All-in Jam 或小 3-Bet 诱捕'
     const isOOP = position === 'SB' || position === 'BB'
     const deep = stackBB >= 150 ? '（深筹码放大 0.5x）' : ''
     return isOOP ? `4.0x ~ 4.5x OOP 3-Bet${deep}` : `3.0x ~ 3.3x IP 3-Bet${deep}`
@@ -620,45 +500,43 @@ function getRecommendedSizing(config: PreflopConfig): string {
     if (stackBB <= 40) return 'All-in 推全下为主'
     return stackBB >= 150 ? '2.5x ~ 2.7x 4-Bet' : '2.2x ~ 2.4x 4-Bet'
   }
-  return stackBB >= 150 ? 'Call IP 或 All-in Jam' : '5-Bet All-in Jam'
+  return stackBB >= 150 ? 'Call IP 或 5-Bet All-in Jam' : '5-Bet All-in Jam'
 }
 
 function buildStrategyNotes(config: PreflopConfig): string[] {
   const notes: string[] = []
-  const { spot, stackBB, profile, position } = config
+  const { spot, stackBB, profile, position, tableFormat } = config
 
-  if (stackBB <= 25) {
-    notes.push(`短筹码（${Math.round(stackBB)}BB）：高牌原始胜率与口袋对价值大幅上升，同花小连张隐含赔率缩水，优先 Push/Fold。`)
+  if (tableFormat === 'hu' && (spot === 'RFI' || spot === 'SB_VS_BB')) {
+    notes.push('HU BTN 100BB 校准至 GTO Wizard 标准：总入池约 82%（Raise ~67% + Limp ~15%），仅弃掉最弱 ~18% 垃圾杂色牌。')
+  } else if (stackBB <= 25) {
+    notes.push(`短筹码（${Math.round(stackBB)}BB）：插值切换至 20BB Nash Push/Fold + Min-Raise 混合骨架，高牌与对子价值大幅提升。`)
   } else if (stackBB >= 140) {
-    notes.push(`深筹码（${Math.round(stackBB)}BB）：同花 A-x、同花连张与中低口袋对的坚果隐含赔率显著提升，降低大牌全下频率、增加翻后控制。`)
+    notes.push(`深筹码（${Math.round(stackBB)}BB）：扩宽同花连张与口袋对的隐含赔率跟注，降低 4-Bet 面对强牌的轻率全下。`)
   } else {
-    notes.push(`有效筹码（${Math.round(stackBB)}BB）：平衡高牌阻断与翻后可玩性，兼顾范围优势与坚果覆盖率。`)
-  }
-
-  if ((config.reshoveThreat ?? 0) >= 0.25) {
-    notes.push('后位存在短码再推全下威胁：自动收缩边缘同花小连张开池，提高强高牌与口袋对的接全下比重。')
+    notes.push(`标准深度（${Math.round(stackBB)}BB）：基准范围对齐 GTO Wizard NL500 6-Max 求解结构（UTG ~17.5% → BTN ~44.5%）。`)
   }
 
   if (spot === 'VS_RFI') {
     notes.push(
       position === 'SB'
-        ? 'SB 处于最差不利位置（OOP），GTO 倾向以 3-Bet 或弃牌策略为主，极少冷跟注以防被 BB 挤压。'
+        ? 'SB 现金桌采用 GTO Wizard 纯 3-Bet or Fold 策略（极低冷跟注率），避免在最差位置被抽水与 BB 挤压双重惩罚。'
         : position === 'BB'
-          ? 'BB 享有最佳底池赔率且关闭行动，防守范围最宽，采用极化 3-Bet（顶强牌 + 弱同花阻断牌）。'
-          : '有位置面对加注时，兼顾线性强牌 3-Bet 与隐含赔率跟注，防范后位挤压。',
+          ? 'BB 面对开池采用极化 3-Bet（顶级价值 + A5s-A2s/K5s/同花隔张阻断诈唬）+ 超宽平跟防守。'
+          : '有位置面对加注以线性强牌与同花轮子 A 3-Bet 为主，保留中对与强同花连张平跟。',
     )
-  } else if (spot === 'VS_3BET') {
-    notes.push('面对 3-Bet 时，A5s/A4s 等同花阻断牌与强高牌承担 4-Bet 诈唬职责，中强牌根据位置与 SPR 决定跟注。')
-  } else if (spot === 'VS_4BET') {
-    notes.push('面对 4-Bet 时底池承诺度极高，范围高度极化为顶级价值与少量 A-blocker 5-Bet 诈唬。')
+  }
+
+  if ((config.reshoveThreat ?? 0) >= 0.25) {
+    notes.push('后位存在短码再推全下威胁：自动收紧低接全下胜率的同花小连张，保留高牌与口袋对。')
   }
 
   if (profile === 'exploit_station') {
-    notes.push('剥削跟注站：大幅砍掉纯诈唬 3-Bet/4-Bet，拓宽 AQ/KQ/AJ/TT 等线性价值加注并增大下注尺度。')
+    notes.push('剥削跟注站：剔除纯阻断诈唬 3-Bet，改用线性高牌/中对价值加注。')
   } else if (profile === 'exploit_nit') {
-    notes.push('剥削紧弱对手：显著放宽偷盲与阻断 3-Bet 频率，但一旦遭到对手反加注，果断放弃边缘牌。')
+    notes.push('剥削紧弱对手：偷盲与轻度 3-Bet 大幅放宽，但面对对手 3-Bet/4-Bet 反击果断弃牌。')
   } else if (profile === 'icm_bubble') {
-    notes.push('ICM 泡沫期：淘汰代价大于翻倍收益，大幅收紧边缘跟注全下范围，保留大筹码施压优势。')
+    notes.push('ICM 泡沫期：显著提高跟注风险溢价，减少边缘平跟。')
   }
 
   return notes

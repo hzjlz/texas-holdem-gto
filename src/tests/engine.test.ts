@@ -15,6 +15,7 @@ import {
 } from '../engine/tableSim'
 import { buildStepDecisionMatrix, compressRange, decompressRange } from '../engine/handHistory'
 import { analyzeEffectiveStacks, buildSidePots, resolvePotPayouts } from '../engine/sidePots'
+import { solveDcfr } from '../engine/dcfrSolver'
 
 describe('Poker Evaluator', () => {
   it('ranks hand categories strictly in order', () => {
@@ -491,5 +492,87 @@ describe('Unequal Stacks, Side Pots & Multi-Opponent Effective Stack', () => {
     expect(actualCell).toBeTruthy()
     // The cell's Call frequency in the 13x13 chart MUST match the feedback's gtoFreqOfChosen!
     expect(Math.round(actualCell.call * 100)).toBeCloseTo(heroCallStep.feedback!.gtoFreqOfChosen, -1)
+  })
+})
+
+describe('GTO Wizard Preflop Calibration & True 2-Player DCFR Nash Equilibrium', () => {
+  it('matches GTO Wizard 100BB preflop VPIP benchmarks (UTG ~17.5%, BTN ~44%, HU BTN ~82%, SB pure 3bet/fold)', () => {
+    const utg = generatePreflopSolution({
+      tableFormat: '6max',
+      position: 'UTG',
+      villainPosition: 'BB',
+      spot: 'RFI',
+      stackBB: 100,
+      profile: 'gto',
+      ante: false,
+    })
+    const btn = generatePreflopSolution({
+      tableFormat: '6max',
+      position: 'BTN',
+      villainPosition: 'BB',
+      spot: 'RFI',
+      stackBB: 100,
+      profile: 'gto',
+      ante: false,
+    })
+    const huBtn = generatePreflopSolution({
+      tableFormat: 'hu',
+      position: 'BTN',
+      villainPosition: 'BB',
+      spot: 'SB_VS_BB',
+      stackBB: 100,
+      profile: 'gto',
+      ante: false,
+    })
+    const sbVsBtn = generatePreflopSolution({
+      tableFormat: '6max',
+      position: 'SB',
+      villainPosition: 'BTN',
+      spot: 'VS_RFI',
+      stackBB: 100,
+      profile: 'gto',
+      ante: false,
+    })
+
+    expect(utg.summary.vpipPct).toBeGreaterThan(15)
+    expect(utg.summary.vpipPct).toBeLessThan(21)
+    expect(btn.summary.vpipPct).toBeGreaterThan(40)
+    expect(btn.summary.vpipPct).toBeLessThan(50)
+    expect(huBtn.summary.vpipPct).toBeGreaterThan(76)
+    expect(huBtn.summary.vpipPct).toBeLessThan(88)
+    // SB in raked 6-Max cash is almost pure 3-bet or fold (<1% cold call)
+    expect(sbVsBtn.summary.callPct).toBeLessThan(1)
+    expect(sbVsBtn.summary.raisePct).toBeGreaterThan(9)
+  })
+
+  it('converges to true Nash Equilibrium on River with <1% pot exploitability and constant-sum EV === Pot', () => {
+    const pot = 20
+    const sol = solveDcfr({
+      board: [
+        makeCard('K', 's'),
+        makeCard('8', 's'),
+        makeCard('3', 'd'),
+        makeCard('2', 'c'),
+        makeCard('5', 's'),
+      ],
+      oopRange: parseRangeString('KK, 88, AKs, AQs, AJs, A5s, A4s, KQs, QJs, JTs, T9s, 98s, AKo'),
+      ipRange: parseRangeString('AA, QQ, JJ, 88, AKs, AQs, AJs, KQs, KJs, QJs, JTs, 98s, AKo, AQo'),
+      potBB: pot,
+      effectiveStackBB: 40,
+      betSizesPotPct: [0.33, 0.75, 1.25],
+      iterations: 220,
+    })
+
+    expect(sol.isExactRiver).toBe(true)
+    // Constant-sum zero-sum game invariant: EV(OOP) + EV(IP) === starting Pot
+    expect(sol.oopEvBB + sol.ipEvBB).toBeCloseTo(pot, 1)
+    // True Nash convergence: exploitability strictly under 1% of pot!
+    expect(sol.exploitabilityPctPot).toBeLessThan(1.0)
+    // Nuts (nut flush AsQs on 3-spade board) must have much higher EV than missed air (T9o/98s)
+    const nutFlush = sol.lookupCombo([makeCard('A', 's'), makeCard('Q', 's')])
+    const lowBluff = sol.lookupCombo([makeCard('T', 'h'), makeCard('9', 'h')])
+    expect(nutFlush).not.toBeNull()
+    expect(lowBluff).not.toBeNull()
+    expect(nutFlush!.evBB).toBeGreaterThan(lowBluff!.evBB + 10)
   })
 })

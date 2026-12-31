@@ -539,6 +539,7 @@ export function computeLiveAdvice(
       liveOppsWithChips.length === 0 && toCall > 0.001 ? Math.min(hero.stack, toCall) : effStack
     const postflopAdvice = solvePostflopSpot({
       heroHand: hero.cards,
+      heroRange: hero.range,
       villainRange: villain.range,
       board: state.board,
       potBB: state.pot,
@@ -1398,6 +1399,7 @@ export function chooseBotAction(state: GameState): LegalActionOption {
   const isIP = opp ? isHeroInPositionPostflop(state, bot.id, opp.id) : true
   const sol = solvePostflopSpot({
     heroHand: bot.cards,
+    heroRange: bot.range,
     villainRange: opp?.range ?? createFullRange(),
     board: state.board,
     potBB: state.pot,
